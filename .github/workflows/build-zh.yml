@@ -349,6 +349,28 @@ jobs:
             /bin/bash -c "sudo -E scripts/build-appimage.sh /build/appdir"
           cp appimage/chiaki-ng.AppImage appimage/chiaki-ng.AppImage_x86_64
 
+      # GUI 冒烟测试：在 Xvfb + Mesa 软件渲染下真正启动 AppImage，加载整个 QML 界面，
+      # 运行期间进程不得退出，日志中不得出现 QML 运行时错误（编译与 qmlformat 语法检查覆盖不到）
+      - name: GUI smoke test (Xvfb, OpenGL)
+        working-directory: chiaki-ng
+        run: |
+          sudo apt-get -y install xvfb xauth libgl1-mesa-dri libegl1 libxkbcommon-x11-0 libxcb-cursor0 > /dev/null
+          export APPIMAGE_EXTRACT_AND_RUN=1 QT_QPA_PLATFORM=xcb QT_LOGGING_RULES="qt.qml.*=true;js=true"
+          set +e
+          timeout 25 xvfb-run -a -s "-screen 0 1280x800x24" ./appimage/chiaki-ng.AppImage_x86_64 --opengl > smoke.log 2>&1
+          rc=$?
+          set -e
+          cat smoke.log
+          echo "exit code: $rc (124 = still running at timeout, expected)"
+          if [ "$rc" -ne 124 ]; then
+            echo "::error::chiaki-ng exited early during GUI smoke test"
+            exit 1
+          fi
+          if grep -E "qrc:.*(Error|is not defined|Cannot read propert|Unable to assign|Cannot assign|is not a type|unavailable|non-existent property|Invalid property|Binding loop|is not a function)|Component not ready|Failed to create root item" smoke.log; then
+            echo "::error::QML runtime errors detected during GUI smoke test"
+            exit 1
+          fi
+
       - name: Upload chiaki-ng Artifact
         uses: actions/upload-artifact@v7
         with:

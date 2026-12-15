@@ -102,7 +102,7 @@ FocusScope {
                     horizontalCenter: parent.horizontalCenter
                     leftMargin: 10
                 }
-                text: ((parent.value / 128.0) * 100).toFixed(0) + qsTr("% Volume")
+                text: qsTr("%1% Volume").arg(((parent.value / 128.0) * 100).toFixed(0))
             }
         }
 
@@ -164,8 +164,8 @@ FocusScope {
                     if (parent.value === -1)
                         return qsTr("No Black Bars");
                     if (parent.value >= 0)
-                        return (parent.value + 1).toFixed(2) + qsTr(" x");
-                    return parent.value.toFixed(2) + qsTr(" x");
+                        return qsTr("%1 x").arg((parent.value + 1).toFixed(2));
+                    return qsTr("%1 x").arg(parent.value.toFixed(2));
                 }
             }
         }

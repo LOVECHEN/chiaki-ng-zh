@@ -410,7 +410,6 @@ DialogView {
                         value: Chiaki.settings.placeboDebandIterations
                         onMoved: Chiaki.settings.placeboDebandIterations = value
                         visible: dialog.showCustomDeband
-                        valueText: qsTr("%1").arg(value)
                     }
 
                     DefaultHint {

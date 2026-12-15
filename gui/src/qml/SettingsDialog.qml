@@ -1041,7 +1041,7 @@ DialogView {
                         KeyNavigation.up: fpsLocalPS4
                         KeyNavigation.down: bitrateLocalPS4
                         KeyNavigation.priority: KeyNavigation.BeforeItem
-                        valueText: (value) + qsTr(" Mbps") + qsTr(" (%1 Mbps)").arg(bitrate.toFixed(0))
+                        valueText: qsTr("%1 Mbps (%2 Mbps)").arg(value).arg(bitrate.toFixed(0))
                     }
 
                     ValueSlider {
@@ -1058,7 +1058,7 @@ DialogView {
                         KeyNavigation.down: bitrateRemotePS4
                         KeyNavigation.priority: KeyNavigation.BeforeItem
                         lastInFocusChain: true
-                        valueText: (value) + qsTr(" Mbps") + qsTr(" (%1 Mbps)").arg(bitrate.toFixed(0))
+                        valueText: qsTr("%1 Mbps (%2 Mbps)").arg(value).arg(bitrate.toFixed(0))
                     }
 
                     ValueSlider {
@@ -1074,7 +1074,7 @@ DialogView {
                         KeyNavigation.up: fpsLocalPS5
                         KeyNavigation.down: codecLocalPS5
                         KeyNavigation.priority: KeyNavigation.BeforeItem
-                        valueText: (value) + qsTr(" Mbps") + qsTr(" (%1 Mbps)").arg(bitrate.toFixed(0))
+                        valueText: qsTr("%1 Mbps (%2 Mbps)").arg(value).arg(bitrate.toFixed(0))
                     }
 
                     ValueSlider {
@@ -1091,7 +1091,7 @@ DialogView {
                         KeyNavigation.down: codecRemotePS5
                         KeyNavigation.priority: KeyNavigation.BeforeItem
                         lastInFocusChain: true
-                        valueText: (value) + qsTr(" Mbps") + qsTr(" (%1 Mbps)").arg(bitrate.toFixed(0))
+                        valueText: qsTr("%1 Mbps (%2 Mbps)").arg(value).arg(bitrate.toFixed(0))
                     }
 
                     SettingLabel {
@@ -1220,7 +1220,7 @@ DialogView {
                                     leftMargin: 10
                                 }
                                 text: {
-                                    (parent.value * 10).toFixed(0) + qsTr(" ms")
+                                    qsTr("%1 ms").arg((parent.value * 10).toFixed(0))
                                 }
                             }
                         }
@@ -1248,7 +1248,7 @@ DialogView {
                                     leftMargin: 10
                                 }
                                 text: {
-                                    ((parent.value / 128.0) * 100).toFixed(0) + qsTr("% volume")
+                                    qsTr("%1% Volume").arg(((parent.value / 128.0) * 100).toFixed(0))
                                 }
                             }
                         }
@@ -2208,7 +2208,7 @@ DialogView {
                                         if(parent.value > 0.99 && parent.value < 1.01)
                                             qsTr("console setting")
                                         else
-                                            (parent.value * 100).toFixed(0) + qsTr(" % console setting")
+                                            qsTr("%1 % console setting").arg((parent.value * 100).toFixed(0))
                                     }
                                 }
                             }
@@ -2313,7 +2313,7 @@ DialogView {
                             stepSize: 1
                             value: Chiaki.settings.portGuessCount
                             onMoved: Chiaki.settings.portGuessCount = value
-                            valueText: value + qsTr(" guesses")
+                            valueText: qsTr("%1 guesses").arg(value)
                         }
 
                         DefaultHint {
@@ -2334,7 +2334,7 @@ DialogView {
                             value: Chiaki.settings.portGuessSocketCount
                             onMoved: Chiaki.settings.portGuessSocketCount = value
                             lastInFocusChain: true
-                            valueText: value + qsTr(" sockets")
+                            valueText: qsTr("%1 sockets").arg(value)
                         }
 
                         DefaultHint {
@@ -2376,7 +2376,7 @@ DialogView {
                         Label {
                             text: {
                                 if(Chiaki.settings.currentProfile)
-                                    qsTr("Current Profile: ") + Chiaki.settings.currentProfile
+                                    qsTr("Current Profile: %1").arg(Chiaki.settings.currentProfile)
                                 else
                                     qsTr("Current Profile: default")
                             }

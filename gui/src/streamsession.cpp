@@ -2814,9 +2814,11 @@ void StreamSession::CancelPsnConnection(bool stop_thread)
 void StreamSession::TriggerFfmpegFrameAvailable()
 {
 	emit FfmpegFrameAvailable();
-	if(measured_bitrate != session.stream_connection.measured_bitrate)
+	// 码率由 takion 线程在 state_mutex 下写入，这里经加锁接口读取，避免跨线程数据竞争
+	const double bitrate = chiaki_stream_connection_get_measured_bitrate(&session.stream_connection);
+	if(measured_bitrate != bitrate)
 	{
-		measured_bitrate = session.stream_connection.measured_bitrate;
+		measured_bitrate = bitrate;
 		emit MeasuredBitrateChanged();
 	}
 }

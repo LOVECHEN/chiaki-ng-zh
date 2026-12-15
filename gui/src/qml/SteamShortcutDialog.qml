@@ -59,7 +59,7 @@ DialogView {
             C.TextField {
                 id: name
                 Layout.preferredWidth: 400
-                text: Chiaki.settings.currentProfile ? qsTr("chiaki-ng ") + Chiaki.settings.currentProfile: qsTr("chiaki-ng")
+                text: Chiaki.settings.currentProfile ? qsTr("chiaki-ng %1").arg(Chiaki.settings.currentProfile): qsTr("chiaki-ng")
                 firstInFocusChain: true
             }
 

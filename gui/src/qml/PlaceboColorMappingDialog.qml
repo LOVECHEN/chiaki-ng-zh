@@ -270,7 +270,6 @@ DialogView {
                         stepSize: 1
                         value: Chiaki.settings.placeboGamutMappingLut3dSizeI
                         onMoved: Chiaki.settings.placeboGamutMappingLut3dSizeI = value
-                        valueText: qsTr("%1").arg(value)
                     }
 
                     DefaultHint {
@@ -288,7 +287,6 @@ DialogView {
                         stepSize: 1
                         value: Chiaki.settings.placeboGamutMappingLut3dSizeC
                         onMoved: Chiaki.settings.placeboGamutMappingLut3dSizeC = value
-                        valueText: qsTr("%1").arg(value)
                     }
 
                     DefaultHint {
@@ -306,7 +304,6 @@ DialogView {
                         stepSize: 1
                         value: Chiaki.settings.placeboGamutMappingLut3dSizeH
                         onMoved: Chiaki.settings.placeboGamutMappingLut3dSizeH = value
-                        valueText: qsTr("%1").arg(value)
                     }
 
                     DefaultHint {
@@ -679,7 +676,6 @@ DialogView {
                         stepSize: 1
                         value: Chiaki.settings.placeboToneMappingToneLutSize
                         onMoved: Chiaki.settings.placeboToneMappingToneLutSize = value
-                        valueText: qsTr("%1").arg(value)
                     }
 
                     DefaultHint {

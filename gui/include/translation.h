@@ -15,9 +15,6 @@ namespace ChiakiTranslation
 	// 可选语言列表，每项 {code, name}，name 为该语言的本地名称
 	QVariantList AvailableLanguages();
 
-	// 实际生效的语言代码（"" 自动时解析为系统匹配到的语言，未匹配为 "en"）
-	QString EffectiveLanguage();
-
 	// 安装对应翻译；可在运行中反复调用以热切换
 	void Apply(const QString &code);
 

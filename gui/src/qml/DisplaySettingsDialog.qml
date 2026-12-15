@@ -99,7 +99,7 @@ DialogView {
                 onMoved: Chiaki.settings.displayTargetPeak = value
 
                 visible: targetPeakChoice.currentIndex == 1
-                valueText: value + qsTr(" nits")
+                valueText: qsTr("%1 nits").arg(value)
             }
 
             DefaultHint {

@@ -82,13 +82,8 @@
         </message>
         <message>
             <location line="+40" />
-            <source>Press any </source>
-            <translation>请按下任意 </translation>
-        </message>
-        <message>
-            <location line="+0" />
-            <source> button to map to DualSense controller button or click close</source>
-            <translation> 按键以映射到 DualSense 手柄按键，或点击关闭</translation>
+            <source>Press any %1 button to map to DualSense controller button or click close</source>
+            <translation>请按下任意 %1 按键以映射到 DualSense 手柄按键，或点击关闭</translation>
         </message>
     </context>
     <context>
@@ -312,8 +307,8 @@
         </message>
         <message>
             <location line="+19" />
-            <source> nits</source>
-            <translation> nits</translation>
+            <source>%1 nits</source>
+            <translation>%1 nits</translation>
         </message>
         <message>
             <location line="+7" />
@@ -800,14 +795,6 @@ or update an existing non-Steam game with the official artwork and controller la
             <location line="+20" />
             <source>LUT 3D Size I:</source>
             <translation>3D LUT 尺寸 I：</translation>
-        </message>
-        <message>
-            <location line="+17" />
-            <location line="+28" />
-            <location line="+28" />
-            <location line="+494" />
-            <source>%1</source>
-            <translation>%1</translation>
         </message>
         <message>
             <location line="-544" />
@@ -1453,11 +1440,6 @@ or update an existing non-Steam game with the official artwork and controller la
             <location line="-280" />
             <source>Deband Iterations:</source>
             <translation>去色带迭代次数：</translation>
-        </message>
-        <message>
-            <location line="+19" />
-            <source>%1</source>
-            <translation>%1</translation>
         </message>
         <message>
             <location line="+6" />
@@ -3055,16 +3037,8 @@ Reason: %1</source>
             <location line="+34" />
             <location line="+33" />
             <location line="+34" />
-            <source> Mbps</source>
-            <translation> Mbps</translation>
-        </message>
-        <message>
-            <location line="-101" />
-            <location line="+34" />
-            <location line="+33" />
-            <location line="+34" />
-            <source> (%1 Mbps)</source>
-            <translation> (%1 Mbps)</translation>
+            <source>%1 Mbps (%2 Mbps)</source>
+            <translation>%1 Mbps（%2 Mbps）</translation>
         </message>
         <message>
             <location line="+6" />
@@ -3112,8 +3086,8 @@ Reason: %1</source>
         </message>
         <message>
             <location line="+20" />
-            <source> ms</source>
-            <translation> ms</translation>
+            <source>%1 ms</source>
+            <translation>%1 毫秒</translation>
         </message>
         <message>
             <location line="+7" />
@@ -3127,8 +3101,8 @@ Reason: %1</source>
         </message>
         <message>
             <location line="+18" />
-            <source>% volume</source>
-            <translation>% 音量</translation>
+            <source>%1% Volume</source>
+            <translation>%1% 音量</translation>
         </message>
         <message>
             <location line="+7" />
@@ -3378,8 +3352,8 @@ Reason: %1</source>
         </message>
         <message>
             <location line="+2" />
-            <source> % console setting</source>
-            <translation> % 主机设置</translation>
+            <source>%1 % console setting</source>
+            <translation>%1 % 主机设置</translation>
         </message>
         <message>
             <location line="+8" />
@@ -3413,8 +3387,8 @@ Reason: %1</source>
         </message>
         <message>
             <location line="+18" />
-            <source> guesses</source>
-            <translation> 次</translation>
+            <source>%1 guesses</source>
+            <translation>%1 次</translation>
         </message>
         <message>
             <location line="+7" />
@@ -3428,8 +3402,8 @@ Reason: %1</source>
         </message>
         <message>
             <location line="+19" />
-            <source> sockets</source>
-            <translation> 个套接字</translation>
+            <source>%1 sockets</source>
+            <translation>%1 个套接字</translation>
         </message>
         <message>
             <location line="+6" />
@@ -3438,8 +3412,8 @@ Reason: %1</source>
         </message>
         <message>
             <location line="+38" />
-            <source>Current Profile: </source>
-            <translation>当前配置档案：</translation>
+            <source>Current Profile: %1</source>
+            <translation>当前配置档案：%1</translation>
         </message>
         <message>
             <location line="+2" />
@@ -3583,8 +3557,8 @@ Please use Steam to map controller or disable Steam Input for the controller bef
         </message>
         <message>
             <location line="+6" />
-            <source>chiaki-ng </source>
-            <translation>chiaki-ng </translation>
+            <source>chiaki-ng %1</source>
+            <translation>chiaki-ng %1</translation>
         </message>
         <message>
             <location line="+0" />
@@ -3626,12 +3600,12 @@ Steam must be restarted!</source>
     <context>
         <name>StreamMenuContent</name>
         <message>
-            <source> x</source>
-            <translation> x</translation>
+            <source>%1 x</source>
+            <translation>%1 x</translation>
         </message>
         <message>
-            <source>% Volume</source>
-            <translation>% 音量</translation>
+            <source>%1% Volume</source>
+            <translation>%1% 音量</translation>
         </message>
         <message>
             <source>Connected to &lt;b&gt;%1&lt;/b&gt;</source>
@@ -3716,10 +3690,8 @@ Steam must be restarted!</source>
         <message>
             <location filename="../src/qml/StreamView.qml" line="+180" />
             <location line="+7" />
-            <source>Audio Disabled in settings
-</source>
-            <translation>已在设置中禁用音频
-</translation>
+            <source>Audio Disabled in settings</source>
+            <translation>已在设置中禁用音频</translation>
         </message>
         <message>
             <location line="-7" />

@@ -28,7 +28,6 @@ namespace
 	QTranslator *app_translator = nullptr;
 	QTranslator *qt_translator = nullptr;
 	QPointer<QQmlEngine> qml_engine;
-	QString effective_language = QStringLiteral("en");
 
 	bool HasTranslation(const QString &code)
 	{
@@ -83,11 +82,6 @@ QVariantList ChiakiTranslation::AvailableLanguages()
 	return result;
 }
 
-QString ChiakiTranslation::EffectiveLanguage()
-{
-	return effective_language;
-}
-
 void ChiakiTranslation::Apply(const QString &code)
 {
 	QCoreApplication *app = QCoreApplication::instance();
@@ -110,7 +104,6 @@ void ChiakiTranslation::Apply(const QString &code)
 	QString target = code.isEmpty() ? ResolveSystemLanguage() : code;
 	if(target != QLatin1String("en") && !HasTranslation(target))
 		target = QStringLiteral("en");
-	effective_language = target;
 
 	if(target != QLatin1String("en"))
 	{

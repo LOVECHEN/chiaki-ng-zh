@@ -477,7 +477,7 @@ DialogView {
                             // 第一项“跟随系统”，其余来自已编译进资源的翻译
                             model: [{ code: "", name: qsTr("System Default") }].concat(Chiaki.settings.availableLanguages)
                             currentIndex: Math.max(0, indexOfValue(Chiaki.settings.language))
-                            onActivated: index => Chiaki.settings.language = currentValue
+                            onActivated: index => Chiaki.settings.language = valueAt(index)
                         }
 
                         Label {

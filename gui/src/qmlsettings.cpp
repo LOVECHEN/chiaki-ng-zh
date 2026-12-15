@@ -1,5 +1,6 @@
 #include "qmlsettings.h"
 #include "sessionlog.h"
+#include "translation.h"
 
 #include <QSet>
 #include <QKeySequence>
@@ -98,6 +99,26 @@ void QmlSettings::setHideCursor(bool enabled)
 {
     settings->SetHideCursor(enabled);
     emit hideCursorChanged();
+}
+
+QString QmlSettings::language() const
+{
+    return settings->GetLanguage();
+}
+
+void QmlSettings::setLanguage(const QString &code)
+{
+    if (settings->GetLanguage() == code)
+        return;
+    settings->SetLanguage(code);
+    // 立即热切换，无需重启
+    ChiakiTranslation::Apply(code);
+    emit languageChanged();
+}
+
+QVariantList QmlSettings::availableLanguages() const
+{
+    return ChiakiTranslation::AvailableLanguages();
 }
 
 bool QmlSettings::showStreamStats() const
@@ -1882,6 +1903,7 @@ void QmlSettings::refreshAllKeys()
     emit remotePlayAskChanged();
     emit addSteamShortcutAskChanged();
     emit hideCursorChanged();
+    emit languageChanged();
     emit audioVideoDisabledChanged();
     emit resolutionLocalPS4Changed();
     emit resolutionRemotePS4Changed();

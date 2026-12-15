@@ -54,7 +54,23 @@ set(SOURCE_FILES
 	src/qmlsvgprovider.cpp
 	include/systemdinhibit.h
 	src/systemdinhibit.cpp
+	include/translation.h
+	src/translation.cpp
 	)
+
+# 界面翻译：.ts 为源文件，.qm 由 CI 的 translations job（lrelease）生成后放入 translations/，
+# 这里在配置阶段把找到的 .qm 生成为资源文件 :/translations/*.qm；没有 .qm 时界面保持英文
+file(GLOB CHIAKI_QM_FILES "${CMAKE_CURRENT_SOURCE_DIR}/translations/*.qm")
+set(CHIAKI_TRANSLATIONS_QRC_CONTENT "<RCC>\n\t<qresource prefix=\"/translations\">\n")
+foreach(qm_file ${CHIAKI_QM_FILES})
+	get_filename_component(qm_name "${qm_file}" NAME)
+	string(APPEND CHIAKI_TRANSLATIONS_QRC_CONTENT "\t\t<file alias=\"${qm_name}\">${qm_file}</file>\n")
+endforeach()
+string(APPEND CHIAKI_TRANSLATIONS_QRC_CONTENT "\t</qresource>\n</RCC>\n")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/translations.qrc" CONTENT "${CHIAKI_TRANSLATIONS_QRC_CONTENT}")
+list(APPEND SOURCE_FILES "${CMAKE_CURRENT_BINARY_DIR}/translations.qrc")
+list(LENGTH CHIAKI_QM_FILES CHIAKI_QM_COUNT)
+message(STATUS "chiaki-ng translations bundled: ${CHIAKI_QM_COUNT}")
 set(RESOURCE_FILES "")
 
 if(APPLE)

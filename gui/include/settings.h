@@ -264,6 +264,10 @@ class Settings : public QObject
 		void SetVSyncEnabled(bool enabled)     { settings.setValue("settings/vsync", enabled); }
 		uint32_t GetLogLevelMask();
 
+		// 界面语言，空字符串 = 跟随系统
+		QString GetLanguage() const				{ return settings.value("settings/language", QString()).toString(); }
+		void SetLanguage(const QString &code)	{ settings.setValue("settings/language", code); }
+
 		bool GetHideCursor() const				{ return settings.value("settings/hide_cursor", true).toBool(); }
 		void SetHideCursor(bool enabled)		{ settings.setValue("settings/hide_cursor", enabled); }
 

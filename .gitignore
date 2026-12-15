@@ -39,3 +39,6 @@ chiaki.conf
 .cache/
 *.vscode
 site/
+
+# 翻译编译产物由 CI 生成
+gui/translations/*.qm

@@ -41,6 +41,8 @@ typedef struct chiaki_ctrl_t
 	ChiakiStopPipe stop_pipe;
 	ChiakiStopPipe notif_pipe;
 	ChiakiMutex notif_mutex;
+	// 串行化“加密计数器自增 + 整帧发送”，ctrl/session/GUI 线程都会发送 ctrl 消息
+	ChiakiMutex send_mutex;
 
 	bool login_pin_requested;
 	bool cant_displaya;

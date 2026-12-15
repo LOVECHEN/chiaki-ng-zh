@@ -597,7 +597,7 @@ static chiaki_socket_t regist_search_connect(ChiakiRegist *regist, struct addrin
 			if(r < 0)
 			{
 				CHIAKI_LOGE(regist->log, "Regist failed to bind socket, trying next address...");
-				continue;
+				goto connect_fail;
 			}
 		}
 		else
@@ -611,7 +611,7 @@ static chiaki_socket_t regist_search_connect(ChiakiRegist *regist, struct addrin
 				int errsv = errno;
 				CHIAKI_LOGE(regist->log, "Regist connect failed, error: %s. Trying next address...", strerror(errsv));
 #endif
-				continue;
+				goto connect_fail;
 			}
 		}
 		connected = true;

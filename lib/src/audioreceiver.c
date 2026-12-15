@@ -257,7 +257,11 @@ unlock_and_exit:
 		}
 
 		if(!frame_cb)
+		{
+			if(deliver_owned_buf)
+				free(deliver_buf);
 			return;
+		}
 
 		frame_cb(deliver_buf, deliver_buf_size, frame_cb_user);
 		if(deliver_owned_buf)

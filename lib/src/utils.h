@@ -209,7 +209,7 @@ static inline char nibble_char(uint8_t v)
 		return '0';
 	if(v < 0xa)
 		return '0' + v;
-	return 'a' + v;
+	return 'a' + (v - 0xa);
 }
 
 static inline ChiakiErrorCode format_hex(char *hex_buf, size_t hex_buf_size, const uint8_t *buf, size_t buf_size)

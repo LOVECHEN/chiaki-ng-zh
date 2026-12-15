@@ -139,7 +139,9 @@ CHIAKI_EXPORT void chiaki_stream_connection_fini(ChiakiStreamConnection *stream_
 static bool state_finished_cond_check(void *user)
 {
 	ChiakiStreamConnection *stream_connection = user;
-	return stream_connection->state_finished || stream_connection->should_stop || stream_connection->remote_disconnected;
+	// state_failed 也要唤醒等待方，否则协议失败要白等到超时
+	return stream_connection->state_finished || stream_connection->state_failed
+		|| stream_connection->should_stop || stream_connection->remote_disconnected;
 }
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnection *stream_connection, chiaki_socket_t *socket)
@@ -228,10 +230,13 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
 
 	err = chiaki_cond_timedwait_pred(&stream_connection->state_cond, &stream_connection->state_mutex, EXPECT_TIMEOUT_MS, state_finished_cond_check, stream_connection);
 	assert(err == CHIAKI_ERR_SUCCESS || err == CHIAKI_ERR_TIMEOUT);
-	CHECK_STOP(close_takion);
-	if(err != CHIAKI_ERR_SUCCESS)
+	// 拥塞控制线程已启动，停止时必须先停它再关闭 takion，否则它会继续使用已关闭的 takion
+	CHECK_STOP(err_congestion_control);
+	if(err != CHIAKI_ERR_SUCCESS || !stream_connection->state_finished)
 	{
 		CHIAKI_LOGE(session->log, "StreamConnection Takion connect failed");
+		if(err == CHIAKI_ERR_SUCCESS)
+			err = CHIAKI_ERR_NETWORK;
 		goto err_congestion_control;
 	}
 
@@ -732,7 +737,7 @@ static ChiakiErrorCode stream_connection_init_crypt(ChiakiStreamConnection *stre
 	if(!stream_connection->gkcrypt_remote)
 	{
 		CHIAKI_LOGE(stream_connection->log, "StreamConnection failed to initialize remote GKCrypt with index 3");
-		free(stream_connection->gkcrypt_local);
+		chiaki_gkcrypt_free(stream_connection->gkcrypt_local);
 		stream_connection->gkcrypt_local = NULL;
 		return CHIAKI_ERR_UNKNOWN;
 	}

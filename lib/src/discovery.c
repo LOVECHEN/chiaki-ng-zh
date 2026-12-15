@@ -322,9 +322,11 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_discovery_thread_stop(ChiakiDiscoveryThread
 	return CHIAKI_ERR_SUCCESS;
 }
 
-static void *discovery_thread_func(void *user)
+/**
+ * 发现线程主循环；oneshot 为 true 时收到第一个有效响应并回调后退出
+ */
+static void discovery_thread_run(ChiakiDiscoveryThread *thread, bool oneshot)
 {
-	ChiakiDiscoveryThread *thread = user;
 	chiaki_thread_set_affinity(CHIAKI_THREAD_NAME_DISCOVERY);
 	ChiakiDiscovery *discovery = thread->discovery;
 
@@ -340,9 +342,10 @@ static void *discovery_thread_func(void *user)
 		}
 
 		char buf[512];
-		struct sockaddr client_addr;
+		// sockaddr_storage 才能完整容纳 IPv6 地址（struct sockaddr 只有 16 字节）
+		struct sockaddr_storage client_addr;
 		socklen_t client_addr_size = sizeof(client_addr);
-		CHIAKI_SSIZET_TYPE n = recvfrom(discovery->socket, buf, sizeof(buf) - 1, 0, &client_addr, &client_addr_size);
+		CHIAKI_SSIZET_TYPE n = recvfrom(discovery->socket, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&client_addr, &client_addr_size);
 		if(n < 0)
 		{
 			CHIAKI_LOGE(discovery->log, "Discovery thread failed to read from socket");
@@ -357,12 +360,9 @@ static void *discovery_thread_func(void *user)
 
 		buf[n] = '\00';
 
-		//CHIAKI_LOGV(discovery->log, "Discovery received:\n%s", buf);
-		//chiaki_log_hexdump_raw(discovery->log, CHIAKI_LOG_VERBOSE, (const uint8_t *)buf, n);
-
 		char addr_buf[64];
 		ChiakiDiscoveryHost response;
-		err = chiaki_discovery_srch_response_parse(&response, &client_addr, addr_buf, sizeof(addr_buf), buf, n);
+		err = chiaki_discovery_srch_response_parse(&response, (struct sockaddr *)&client_addr, addr_buf, sizeof(addr_buf), buf, n);
 		if(err != CHIAKI_ERR_SUCCESS)
 		{
 			CHIAKI_LOGI(discovery->log, "Discovery Response invalid");
@@ -370,66 +370,23 @@ static void *discovery_thread_func(void *user)
 		}
 
 		if(thread->cb)
+		{
 			thread->cb(&response, thread->cb_user);
+			if(oneshot)
+				break;
+		}
 	}
+}
 
+static void *discovery_thread_func(void *user)
+{
+	discovery_thread_run(user, false);
 	return NULL;
 }
 
 static void *discovery_thread_func_oneshot(void *user)
 {
-	ChiakiDiscoveryThread *thread = user;
-	chiaki_thread_set_affinity(CHIAKI_THREAD_NAME_DISCOVERY);
-	ChiakiDiscovery *discovery = thread->discovery;
-
-	while(1)
-	{
-		ChiakiErrorCode err = chiaki_stop_pipe_select_single(&thread->stop_pipe, discovery->socket, false, UINT64_MAX);
-		if(err == CHIAKI_ERR_CANCELED)
-			break;
-		if(err != CHIAKI_ERR_SUCCESS)
-		{
-			CHIAKI_LOGE(discovery->log, "Discovery thread failed to select");
-			break;
-		}
-
-		char buf[512];
-		struct sockaddr client_addr;
-		socklen_t client_addr_size = sizeof(client_addr);
-		CHIAKI_SSIZET_TYPE n = recvfrom(discovery->socket, buf, sizeof(buf) - 1, 0, &client_addr, &client_addr_size);
-		if(n < 0)
-		{
-			CHIAKI_LOGE(discovery->log, "Discovery thread failed to read from socket");
-			break;
-		}
-
-		if(n == 0)
-			continue;
-
-		if(n > sizeof(buf) - 1)
-			n = sizeof(buf) - 1;
-
-		buf[n] = '\00';
-
-		//CHIAKI_LOGV(discovery->log, "Discovery received:\n%s", buf);
-		//chiaki_log_hexdump_raw(discovery->log, CHIAKI_LOG_VERBOSE, (const uint8_t *)buf, n);
-
-		char addr_buf[64];
-		ChiakiDiscoveryHost response;
-		err = chiaki_discovery_srch_response_parse(&response, &client_addr, addr_buf, sizeof(addr_buf), buf, n);
-		if(err != CHIAKI_ERR_SUCCESS)
-		{
-			CHIAKI_LOGI(discovery->log, "Discovery Response invalid");
-			continue;
-		}
-
-		if(thread->cb)
-		{
-			thread->cb(&response, thread->cb_user);
-			break;
-		}
-	}
-
+	discovery_thread_run(user, true);
 	return NULL;
 }
 

@@ -128,6 +128,7 @@ void chiaki_session_send_event(ChiakiSession *session, ChiakiEvent *event);
 
 static void *ctrl_thread_func(void *user);
 static ChiakiErrorCode ctrl_message_send(ChiakiCtrl *ctrl, uint16_t type, const uint8_t *payload, size_t payload_size);
+static void ctrl_message_queue_free(ChiakiCtrlMessageQueue *queue);
 static void ctrl_message_received_session_id(ChiakiCtrl *ctrl, uint8_t *payload, size_t payload_size);
 static void ctrl_message_received_heartbeat_req(ChiakiCtrl *ctrl, uint8_t *payload, size_t payload_size);
 static void ctrl_message_received_login_pin_req(ChiakiCtrl *ctrl, uint8_t *payload, size_t payload_size);
@@ -146,6 +147,12 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_ctrl_init(ChiakiCtrl *ctrl, ChiakiSession *
 	ChiakiErrorCode err = chiaki_mutex_init(&ctrl->notif_mutex, false);
 	if(err != CHIAKI_ERR_SUCCESS)
 		return err;
+	err = chiaki_mutex_init(&ctrl->send_mutex, false);
+	if(err != CHIAKI_ERR_SUCCESS)
+	{
+		chiaki_mutex_fini(&ctrl->notif_mutex);
+		return err;
+	}
 	chiaki_mutex_lock(&ctrl->notif_mutex);
 	ctrl->session = session;
 
@@ -176,6 +183,7 @@ error_stop_pipe:
 	chiaki_stop_pipe_fini(&ctrl->stop_pipe);
 error_mutex:
 	chiaki_mutex_unlock(&ctrl->notif_mutex);
+	chiaki_mutex_fini(&ctrl->send_mutex);
 	chiaki_mutex_fini(&ctrl->notif_mutex);
 	return err;
 }
@@ -209,6 +217,14 @@ CHIAKI_EXPORT void chiaki_ctrl_fini(ChiakiCtrl *ctrl)
 {
 	chiaki_stop_pipe_fini(&ctrl->stop_pipe);
 	chiaki_stop_pipe_fini(&ctrl->notif_pipe);
+	// 线程已 join，释放没来得及发送的消息
+	while(ctrl->msg_queue)
+	{
+		ChiakiCtrlMessageQueue *next = ctrl->msg_queue->next;
+		ctrl_message_queue_free(ctrl->msg_queue);
+		ctrl->msg_queue = next;
+	}
+	chiaki_mutex_fini(&ctrl->send_mutex);
 	chiaki_mutex_fini(&ctrl->notif_mutex);
 	free(ctrl->login_pin);
 }
@@ -680,7 +696,19 @@ static void *ctrl_thread_func(void *user)
 	return NULL;
 }
 
+static ChiakiErrorCode ctrl_message_send_locked(ChiakiCtrl *ctrl, uint16_t type, const uint8_t *payload, size_t payload_size);
+
 static ChiakiErrorCode ctrl_message_send(ChiakiCtrl *ctrl, uint16_t type, const uint8_t *payload, size_t payload_size)
+{
+	ChiakiErrorCode err = chiaki_mutex_lock(&ctrl->send_mutex);
+	if(err != CHIAKI_ERR_SUCCESS)
+		return err;
+	err = ctrl_message_send_locked(ctrl, type, payload, payload_size);
+	chiaki_mutex_unlock(&ctrl->send_mutex);
+	return err;
+}
+
+static ChiakiErrorCode ctrl_message_send_locked(ChiakiCtrl *ctrl, uint16_t type, const uint8_t *payload, size_t payload_size)
 {
 	if(!(payload_size == 0 || payload))
 		return CHIAKI_ERR_INVALID_DATA;
@@ -723,14 +751,19 @@ static ChiakiErrorCode ctrl_message_send(ChiakiCtrl *ctrl, uint16_t type, const 
 
 	if(ctrl->session->rudp)
 	{
-		uint8_t buf_size = 8 + payload_size;
-		uint8_t buf[buf_size];
+		size_t buf_size = 8 + payload_size;
+		uint8_t *buf = malloc(buf_size);
+		if(!buf)
+		{
+			free(enc);
+			return CHIAKI_ERR_MEMORY;
+		}
 		memcpy(buf, header, 8);
 		if(enc)
 			memcpy(buf + 8, enc, payload_size);
 		free(enc);
-		ChiakiErrorCode err;
-		err = chiaki_rudp_send_ctrl_message(ctrl->session->rudp, buf, buf_size);
+		ChiakiErrorCode err = chiaki_rudp_send_ctrl_message(ctrl->session->rudp, buf, buf_size);
+		free(buf);
 		if(err != CHIAKI_ERR_SUCCESS)
 		{
 			CHIAKI_LOGE(ctrl->session->log, "Failed to send Ctrl Message");
@@ -1217,10 +1250,17 @@ static ChiakiErrorCode ctrl_connect(ChiakiCtrl *ctrl)
 	{
 		CHIAKI_LOGI(session->log, "CTRL - Starting RUDP session");
 		RudpMessage message;
-		ChiakiErrorCode err = chiaki_rudp_send_recv(session->rudp, &message, NULL, 0, 0, INIT_REQUEST, INIT_RESPONSE, 8, 3);
+		err = chiaki_rudp_send_recv(session->rudp, &message, NULL, 0, 0, INIT_REQUEST, INIT_RESPONSE, 8, 3);
 		if(err != CHIAKI_ERR_SUCCESS)
 		{
 			CHIAKI_LOGE(session->log, "CTRL - Failed to init rudp");
+			goto error;
+		}
+		if(message.data_size < 8)
+		{
+			CHIAKI_LOGE(session->log, "CTRL - RUDP init response too short");
+			chiaki_rudp_message_pointers_free(&message);
+			err = CHIAKI_ERR_INVALID_RESPONSE;
 			goto error;
 		}
 		size_t init_response_size = message.data_size - 8;
@@ -1264,7 +1304,10 @@ static ChiakiErrorCode ctrl_connect(ChiakiCtrl *ctrl)
 	uint8_t ostype_enc[128];
 	size_t ostype_len = strlen(SESSION_OSTYPE) + 1;
 	if(ostype_len > sizeof(ostype_enc))
+	{
+		err = CHIAKI_ERR_BUF_TOO_SMALL;
 		goto error;
+	}
 	err = chiaki_rpcrypt_encrypt(&session->rpcrypt, ctrl->crypt_counter_local++, (const uint8_t *)SESSION_OSTYPE, ostype_enc, ostype_len);
 	if(err != CHIAKI_ERR_SUCCESS)
 		goto error;
@@ -1363,7 +1406,10 @@ static ChiakiErrorCode ctrl_connect(ChiakiCtrl *ctrl)
 			have_streaming_type ? streaming_type_b64 : "",
 			have_streaming_type ? "\r\n" : "");
 	if(request_len < 0 || request_len >= sizeof(send_buf))
+	{
+		err = CHIAKI_ERR_BUF_TOO_SMALL;
 		goto error;
+	}
 
 	CHIAKI_LOGI(session->log, "Sending ctrl request");
 	chiaki_log_hexdump(session->log, CHIAKI_LOG_VERBOSE, (const uint8_t *)send_buf, (size_t)request_len);
@@ -1391,6 +1437,7 @@ static ChiakiErrorCode ctrl_connect(ChiakiCtrl *ctrl)
 			if(sent < 0)
 			{
 				CHIAKI_LOGE(session->log, "Failed to send ctrl request");
+				err = CHIAKI_ERR_NETWORK;
 				goto error;
 			}
 

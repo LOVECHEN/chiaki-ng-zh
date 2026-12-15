@@ -4,7 +4,6 @@
 #include <QKeyEvent>
 #include <QDateTime>
 #include <QHash>
-#include <QStyleHints>
 #include <QGuiApplication>
 #include <QQuickWindow>
 

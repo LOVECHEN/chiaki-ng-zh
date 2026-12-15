@@ -165,7 +165,7 @@ CHIAKI_EXPORT int chiaki_cli_cmd_discover(ChiakiLog *log, int argc, char *argv[]
 	}
 
 	ChiakiDiscoveryThread thread;
-	err = chiaki_discovery_thread_start_oneshot(&thread, &discovery, discovery_cb, NULL);
+	err = chiaki_discovery_thread_start_oneshot(&thread, &discovery, discovery_cb, log);
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
 		CHIAKI_LOGE(log, "Discovery thread init failed");

@@ -35,7 +35,7 @@ class ControllerManager : public QObject
 		bool creating_controller_mapping;
 		bool joystick_allow_background_events;
 		bool is_app_active;
-		bool moved;
+		bool moved = false;
 		uint8_t dualsense_intensity;
 
 		void ControllerClosed(Controller *controller);

@@ -775,7 +775,13 @@ signals:
     void placeboChanged();
 
 private:
+    // 按 Q_PROPERTY 的 NOTIFY 发信号；placebo_only 时只发 placebo* 和 directFrameMapping
+    void emitNotifySignals(bool placebo_only);
+
     Settings *settings = {};
     QStringList audio_in_devices;
     QStringList audio_out_devices;
+    // availableDecoders 是 CONSTANT 属性，枚举（可能创建 CUDA 设备）只做一次
+    mutable QStringList available_decoders_cache;
+    mutable bool available_decoders_cached = false;
 };

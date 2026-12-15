@@ -15,6 +15,8 @@
 #include <QFutureWatcher>
 #include <QFuture>
 #include <QAtomicInteger>
+#include <atomic>
+#include <functional>
 #ifdef CHIAKI_HAVE_WEBENGINE
 #include <QQuickWebEngineProfile>
 #include <QWebEngineUrlRequestInterceptor>
@@ -33,6 +35,7 @@ class QmlRegist : public QObject
 
 public:
     QmlRegist(const ChiakiRegistInfo &regist_info, uint32_t log_mask, QObject *parent = nullptr);
+    ~QmlRegist();
 
 signals:
     void log(ChiakiLogLevel level, const QString &msg);
@@ -45,6 +48,7 @@ private:
 
     ChiakiLog chiaki_log;
     ChiakiRegist chiaki_regist;
+    bool started = false;
 };
 
 class PsnConnectionWorker : public QObject
@@ -153,8 +157,6 @@ public:
 
     bool autoConnect() const;
 
-    void psnConnector();
-
     void createSession(const StreamSessionConnectInfo &connect_info);
 
     void psnSessionStart();
@@ -179,7 +181,7 @@ public:
 
     bool zeroCopy()        { return !disable_zero_copy; };
     void disableZeroCopy() { disable_zero_copy = true; };
-    void enableZeroCopy()  { disable_zero_copy = false; };
+    void creatingControllerMapping(bool creating_controller_mapping);
 
     Q_INVOKABLE void deleteHost(int index);
     Q_INVOKABLE void wakeUpHost(int index, QString nickname = QString());
@@ -202,7 +204,6 @@ public:
     Q_INVOKABLE void psnCancel(bool stop_thread);
     Q_INVOKABLE void refreshPsnToken();
     Q_INVOKABLE void beginControllerMapping(bool reset_mapping);
-    Q_INVOKABLE void creatingControllerMapping(bool creating_controller_mapping);
     Q_INVOKABLE void updateButton(int chiaki_button, QString physical_button, int new_index);
     Q_INVOKABLE void controllerMappingSelectButton();
     Q_INVOKABLE void controllerMappingReset();
@@ -235,7 +236,6 @@ signals:
     void discoveryEnabledChanged();
     void hostsChanged();
     void hiddenHostsChanged();
-    void psnTokenChanged();
     void psnCredsExpired();
     void autoConnectChanged();
     void wakeupStartInitiated();
@@ -256,26 +256,46 @@ private:
 
         DiscoveryHost discovery_host;
         ManualHost manual_host;
-        bool discovered;
+        bool discovered = false;
 
         PsnHost psn_host;
         QString duid;
         RegisteredHost registered_host;
-        bool registered;
+        bool registered = false;
 
         QString GetHostAddr() const { return discovered ? discovery_host.host_addr : manual_host.GetHost(); }
         bool IsPS5() const { return discovered ? discovery_host.ps5 :
             (registered ? chiaki_target_is_ps5(registered_host.GetTarget()) : true); }
     };
 
+    // 工作线程拉取的 PSN 主机列表（只含开启了远程游玩的 PS5）
+    struct PsnDeviceList {
+        bool ok = false;
+        QList<PsnHost> ps5_hosts;
+    };
+
     DisplayServer displayServerAt(int index) const;
+    // hosts()、displayServerAt() 与自动连接共用的"可见 PSN 主机"列表，保证 index 一致
+    QList<QPair<QString, PsnHost>> visiblePsnHosts(const QList<DiscoveryHost> &discovered) const;
+    QString duidForDiscovered(const DiscoveryHost &host, bool registered) const;
+    QList<ManualHost> manualsForDiscovered(const DiscoveryHost &host, const QList<ManualHost> &manual_hosts) const;
+    void syncHiddenDiscoveredHosts();
+    bool psnTokenNeedsRefresh() const;
+    void withFreshPsnToken(std::function<void()> on_ok, std::function<void(const QString &)> on_error = {});
+    void connectSettingsSignals();
+    void setupSleepHooks();
+    void startPsnAutoConnect();
+    void suppressPsnNickname(const QString &nickname);
+    void resetFrameState();
+    void startPsnAccountIdFlow(const QString &code, std::function<void(const QString &)> on_ok, std::function<void(const QString &)> on_error);
+    static PsnDeviceList fetchPsnDevices(QString psn_token, uint32_t log_mask);
+    void applyPsnDevices(const PsnDeviceList &list);
     bool sendWakeup(const DisplayServer &server);
     bool sendWakeup(const QString &host, const QByteArray &regist_key, bool ps5);
     void updateControllers();
     void updateControllerMappings();
     void updateDiscoveryHosts();
     void updatePsnHosts();
-    void updatePsnHostsThread();
     void updateAudioVolume();
     void resumeFromSleep();
     uint32_t getStreamShortcut() const;
@@ -309,9 +329,14 @@ private:
     bool controller_mapping_default_mapping = false;
     bool controller_mapping_altered = false;
     bool updating_psn_hosts = false;
-    QFutureWatcher<void> psn_hosts_watcher;
-    QFuture<void> psn_hosts_future;
-    bool disable_zero_copy = false;
+    QFutureWatcher<PsnDeviceList> psn_hosts_watcher;
+    // profile 切换时递增，丢弃旧 profile 发起的 PSN 主机拉取结果
+    int psn_hosts_generation = 0;
+    int psn_hosts_request_generation = 0;
+    // 最近一次成功拉取的 PSN 主机，已注册主机变化时据此重新筛选
+    PsnDeviceList psn_last_devices;
+    // 帧线程读取、主线程写入
+    std::atomic_bool disable_zero_copy{false};
     QMutex hw_transfer_state_mutex;
     QSet<int> logged_hw_transfer_formats;
     QSet<int> logged_hw_transfer_failures;

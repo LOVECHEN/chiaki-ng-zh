@@ -1,18 +1,20 @@
 #include "jsonrequester.h"
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QCoreApplication>
 #include <QTimer>
 
 namespace {
 constexpr int kRequestTimeoutMs = 10000;
 }
 
-JsonRequester::JsonRequester(QObject* parent) : QObject(parent), networkManager(new QNetworkAccessManager(this)) {
-    connect(networkManager, &QNetworkAccessManager::finished, this, &JsonRequester::onRequestFinished);
+JsonRequester::JsonRequester(QObject* parent) : QObject(parent) {
 }
 
-QString JsonRequester::generateBearerAuthHeader(QString bearerToken) {
-    return QString("Bearer %1").arg(bearerToken);
+QNetworkAccessManager* JsonRequester::sharedNetworkManager() {
+    // 只在 GUI 线程使用；挂在 QCoreApplication 下随应用退出释放
+    static QNetworkAccessManager* manager = new QNetworkAccessManager(QCoreApplication::instance());
+    return manager;
 }
 
 QString JsonRequester::generateBasicAuthHeader(QString username, QString password) {
@@ -37,6 +39,7 @@ void JsonRequester::makeRequest(bool post, const QString& url, const QString& au
     request.setRawHeader("Authorization", authHeader.toUtf8());
     request.setRawHeader("Content-Type", contentType.toUtf8());
 
+    QNetworkAccessManager* networkManager = sharedNetworkManager();
     QNetworkReply* reply;
     if (post) {
         QByteArray postData = body.toUtf8();
@@ -44,6 +47,12 @@ void JsonRequester::makeRequest(bool post, const QString& url, const QString& au
     } else {
         reply = networkManager->get(request);
     }
+    // reply 归本对象所有：请求者先被销毁时随之中止并释放
+    reply->setParent(this);
+    // 共享的 manager 会把所有 reply 的 finished 发给每个连接者，所以按 reply 单独连接
+    connect(reply, &QNetworkReply::finished, this, [this, reply, url]() {
+        onRequestFinished(reply, url);
+    });
 
     QTimer* timeoutTimer = new QTimer(reply);
     timeoutTimer->setSingleShot(true);
@@ -54,14 +63,9 @@ void JsonRequester::makeRequest(bool post, const QString& url, const QString& au
         }
     });
     timeoutTimer->start(kRequestTimeoutMs);
-
-    currentReplies.insert(reply, url);
 }
 
-void JsonRequester::onRequestFinished(QNetworkReply* reply) {
-    const QString url = currentReplies.value(reply);
-    currentReplies.remove(reply);
-
+void JsonRequester::onRequestFinished(QNetworkReply* reply, const QString& url) {
     if (reply->error() == QNetworkReply::NoError) {
         const QByteArray data = reply->readAll();
         const QJsonDocument jsonDocument = QJsonDocument::fromJson(data);

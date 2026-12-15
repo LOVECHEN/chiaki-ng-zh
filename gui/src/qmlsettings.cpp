@@ -3,6 +3,8 @@
 #include "translation.h"
 
 #include <QSet>
+#include <QMetaProperty>
+#include <QtMath>
 #include <QKeySequence>
 #include <QFutureWatcher>
 #include <QtConcurrentRun>
@@ -666,7 +668,8 @@ void QmlSettings::setSZoomFactor(float factor)
 
 int QmlSettings::packetLossReportedMax() const
 {
-    return static_cast<int>(settings->GetPacketLossReportedMax() * 100);
+    // 四舍五入：0.53f * 100 = 52.99…，直接截断会显示成 52
+    return qRound(settings->GetPacketLossReportedMax() * 100);
 }
 
 void QmlSettings::setPacketLossReportedMax(int packet_loss_reported_max)
@@ -1705,6 +1708,8 @@ void QmlSettings::clearKeyMapping()
 
 QStringList QmlSettings::availableDecoders() const
 {
+    if (available_decoders_cached)
+        return available_decoders_cache;
     static QSet<QString> allowed = {
         "vulkan",
 #if defined(Q_OS_LINUX)
@@ -1728,6 +1733,8 @@ QStringList QmlSettings::availableDecoders() const
             out.append(name);
     }
     out.append("auto");
+    available_decoders_cache = out;
+    available_decoders_cached = true;
     return out;
 }
 
@@ -1784,74 +1791,12 @@ QVariantList QmlSettings::controllerMapping() const
 
 QString QmlSettings::stringForDpadShortcut() const
 {
-    QString shortcut_string = "";
-    bool plus_next = false;
-    uint shortcut1 = settings->GetDpadTouchShortcut1();
-    uint shortcut2 = settings->GetDpadTouchShortcut2();
-    uint shortcut3 = settings->GetDpadTouchShortcut3();
-    uint shortcut4 = settings->GetDpadTouchShortcut4();
-    if(shortcut1)
-    {
-        shortcut_string.append(Settings::GetChiakiControllerButtonName(1 << (shortcut1 - 1)));
-        plus_next = true;
-    }
-    if(shortcut2)
-    {
-        if(plus_next)
-            shortcut_string.append("+");
-        plus_next = true;
-        shortcut_string.append(Settings::GetChiakiControllerButtonName(1 << (shortcut2 - 1)));
-    }
-    if(shortcut3)
-    {
-        if(plus_next)
-            shortcut_string.append("+");
-        plus_next = true;
-        shortcut_string.append(Settings::GetChiakiControllerButtonName(1 << (shortcut3 - 1)));
-    }
-    if(shortcut4)
-    {
-        if(plus_next)
-            shortcut_string.append("+");
-        shortcut_string.append(Settings::GetChiakiControllerButtonName(1 << (shortcut4 - 1)));
-    }
-    return shortcut_string;
+    return Settings::ShortcutButtonString(settings->GetDpadTouchShortcuts());
 }
 
 QString QmlSettings::stringForStreamMenuShortcut() const
 {
-    QString shortcut_string = "";
-    bool plus_next = false;
-    uint shortcut1 = settings->GetStreamMenuShortcut1();
-    uint shortcut2 = settings->GetStreamMenuShortcut2();
-    uint shortcut3 = settings->GetStreamMenuShortcut3();
-    uint shortcut4 = settings->GetStreamMenuShortcut4();
-    if(shortcut1)
-    {
-        shortcut_string.append(Settings::GetChiakiControllerButtonName(1 << (shortcut1 - 1)));
-        plus_next = true;
-    }
-    if(shortcut2)
-    {
-        if(plus_next)
-            shortcut_string.append("+");
-        plus_next = true;
-        shortcut_string.append(Settings::GetChiakiControllerButtonName(1 << (shortcut2 - 1)));
-    }
-    if(shortcut3)
-    {
-        if(plus_next)
-            shortcut_string.append("+");
-        plus_next = true;
-        shortcut_string.append(Settings::GetChiakiControllerButtonName(1 << (shortcut3 - 1)));
-    }
-    if(shortcut4)
-    {
-        if(plus_next)
-            shortcut_string.append("+");
-        shortcut_string.append(Settings::GetChiakiControllerButtonName(1 << (shortcut4 - 1)));
-    }
-    return shortcut_string;
+    return Settings::ShortcutButtonString(settings->GetStreamMenuShortcuts());
 }
 
 void QmlSettings::deleteRegisteredHost(int index)
@@ -1898,165 +1843,37 @@ void QmlSettings::setSettings(Settings *new_settings)
     refreshAllKeys();
 }
 
+void QmlSettings::emitNotifySignals(bool placebo_only)
+{
+    const QMetaObject *mo = metaObject();
+    QSet<int> emitted;
+    for (int i = mo->propertyOffset(); i < mo->propertyCount(); ++i)
+    {
+        const QMetaProperty prop = mo->property(i);
+        if (!prop.hasNotifySignal())
+            continue;
+        const QLatin1String name(prop.name());
+        const bool is_placebo = name.startsWith(QLatin1String("placebo")) || name == QLatin1String("directFrameMapping");
+        if (placebo_only && !is_placebo)
+            continue;
+        const QMetaMethod signal = prop.notifySignal();
+        // 多个属性可能共用一个 NOTIFY（如 audioDevicesChanged），只发一次
+        if (emitted.contains(signal.methodIndex()))
+            continue;
+        emitted.insert(signal.methodIndex());
+        signal.invoke(this, Qt::DirectConnection);
+    }
+}
+
 void QmlSettings::refreshAllKeys()
 {
-    emit remotePlayAskChanged();
-    emit addSteamShortcutAskChanged();
-    emit hideCursorChanged();
-    emit languageChanged();
-    emit audioVideoDisabledChanged();
-    emit resolutionLocalPS4Changed();
-    emit resolutionRemotePS4Changed();
-    emit resolutionLocalPS5Changed();
-    emit resolutionRemotePS5Changed();
-    emit disconnectActionChanged();
-    emit suspendActionChanged();
-    emit logVerboseChanged();
-    emit logSanitizeChanged();
-    emit vSyncEnabledChanged();
-    emit hapticOverrideChanged();
-    emit rumbleHapticsIntensityChanged();
-    emit buttonsByPositionChanged();
-    emit allowJoystickBackgroundEventsChanged();
-    emit startMicUnmutedChanged();
-    emit showStreamStatsChanged();
-    emit streamerModeChanged();
-#ifdef CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE
-    emit verticalDeckChanged();
-    emit steamDeckHapticsChanged();
-#endif
-#ifdef CHIAKI_GUI_ENABLE_SPEEX
-    emit speechProcessingChanged();
-    emit noiseSuppressLevelChanged();
-    emit echoSuppressLevelChanged();
-#endif
-    emit displayTargetContrastChanged();
-    emit displayTargetPeakChanged();
-    emit displayTargetPrimChanged();
-    emit displayTargetTrcChanged();
-    emit fullscreenDoubleClickChanged();
-    emit fpsLocalPS4Changed();
-    emit fpsRemotePS4Changed();
-    emit fpsLocalPS5Changed();
-    emit fpsRemotePS5Changed();
-    emit bitrateLocalPS4Changed();
-    emit bitrateRemotePS4Changed();
-    emit bitrateLocalPS5Changed();
-    emit bitrateRemotePS5Changed();
-    emit codecLocalPS5Changed();
-    emit codecRemotePS5Changed();
-    emit audioBufferSizeChanged();
-    emit audioVolumeChanged();
-    emit audioOutDeviceChanged();
-    emit audioInDeviceChanged();
-    emit wifiDroppedNotifChanged();
-    emit portGuessingEnabledChanged();
-    emit portGuessCountChanged();
-    emit portGuessSocketCountChanged();
-    emit decoderChanged();
-    emit windowTypeChanged();
-    emit customResolutionWidthChanged();
-    emit customResolutionHeightChanged();
-    emit sZoomFactorChanged();
-    emit videoPresetChanged();
-    emit rendererBackendChanged();
-    emit vulkanDeferredSwapChanged();
-    emit autoConnectMacChanged();
-    emit audioDevicesChanged();
-    emit registeredHostsChanged();
-    emit psnAuthTokenChanged();
-    emit psnRefreshTokenChanged();
-    emit psnAuthTokenExpiryChanged();
-    emit psnAccountIdChanged();
-    emit mouseTouchEnabledChanged();
-    emit keyboardEnabledChanged();
-    emit dpadTouchEnabledChanged();
-    emit iDROnFECFailureEnabledChanged();
-    emit dpadTouchIncrementChanged();
-    emit dpadTouchShortcut1Changed();
-    emit dpadTouchShortcut2Changed();
-    emit dpadTouchShortcut3Changed();
-    emit dpadTouchShortcut4Changed();
-    emit streamMenuEnabledChanged();
-    emit streamMenuShortcut1Changed();
-    emit streamMenuShortcut2Changed();
-    emit streamMenuShortcut3Changed();
-    emit streamMenuShortcut4Changed();
-    emit controllerMappingChanged();
-    emit packetLossReportedMaxChanged();
-    emit currentProfileChanged();
-    emit profilesChanged();
-    refreshAllPlaceboKeys();
+    emitNotifySignals(false);
+    emit placeboChanged();
 }
 
 void QmlSettings::refreshAllPlaceboKeys()
 {
-    emit directFrameMappingChanged();
-    emit placeboUpscalerChanged();
-    emit placeboPlaneUpscalerChanged();
-    emit placeboDownscalerChanged();
-    emit placeboPlaneDownscalerChanged();
-    emit placeboFrameMixerChanged();
-    emit placeboDeinterlaceEnabledChanged();
-    emit placeboDeinterlacePresetChanged();
-    emit placeboDeinterlaceAlgorithmChanged();
-    emit placeboDeinterlaceSkipSpatialChanged();
-    emit placeboAntiringingStrengthChanged();
-    emit placeboDebandEnabledChanged();
-    emit placeboDebandPresetChanged();
-    emit placeboDebandIterationsChanged();
-    emit placeboDebandThresholdChanged();
-    emit placeboDebandRadiusChanged();
-    emit placeboDebandGrainChanged();
-    emit placeboSigmoidEnabledChanged();
-    emit placeboSigmoidPresetChanged();
-    emit placeboSigmoidCenterChanged();
-    emit placeboSigmoidSlopeChanged();
-    emit placeboColorAdjustmentEnabledChanged();
-    emit placeboColorAdjustmentPresetChanged();
-    emit placeboColorAdjustmentBrightnessChanged();
-    emit placeboColorAdjustmentContrastChanged();
-    emit placeboColorAdjustmentSaturationChanged();
-    emit placeboColorAdjustmentHueChanged();
-    emit placeboColorAdjustmentGammaChanged();
-    emit placeboColorAdjustmentTemperatureChanged();
-    emit placeboPeakDetectionEnabled();
-    emit placeboPeakDetectionPresetChanged();
-    emit placeboPeakDetectionPeakSmoothingPeriodChanged();
-    emit placeboPeakDetectionSceneThresholdLowChanged();
-    emit placeboPeakDetectionSceneThresholdHighChanged();
-    emit placeboPeakDetectionPeakPercentileChanged();
-    emit placeboPeakDetectionBlackCutoffChanged();
-    emit placeboPeakDetectionAllowDelayedPeakChanged();
-    emit placeboColorMappingEnabledChanged();
-    emit placeboColorMappingPresetChanged();
-    emit placeboGamutMappingFunctionChanged();
-    emit placeboGamutMappingPerceptualDeadzoneChanged();
-    emit placeboGamutMappingPerceptualStrengthChanged();
-    emit placeboGamutMappingColorimetricGammaChanged();
-    emit placeboGamutMappingSoftClipKneeChanged();
-    emit placeboGamutMappingSoftClipDesatChanged();
-    emit placeboGamutMappingLut3dSizeIChanged();
-    emit placeboGamutMappingLut3dSizeCChanged();
-    emit placeboGamutMappingLut3dSizeHChanged();
-    emit placeboGamutMappingLut3dTricubicEnabledChanged();
-    emit placeboGamutMappingGamutExpansionEnabledChanged();
-    emit placeboToneMappingFunctionChanged();
-    emit placeboToneMappingKneeAdaptationChanged();
-    emit placeboToneMappingKneeMinimumChanged();
-    emit placeboToneMappingKneeMaximumChanged();
-    emit placeboToneMappingKneeDefaultChanged();
-    emit placeboToneMappingKneeOffsetChanged();
-    emit placeboToneMappingSlopeTuningChanged();
-    emit placeboToneMappingSlopeOffsetChanged();
-    emit placeboToneMappingSplineContrastChanged();
-    emit placeboToneMappingReinhardContrastChanged();
-    emit placeboToneMappingLinearKneeChanged();
-    emit placeboToneMappingExposureChanged();
-    emit placeboToneMappingInverseToneMappingEnabledChanged();
-    emit placeboToneMappingMetadataChanged();
-    emit placeboToneMappingToneLutSizeChanged();
-    emit placeboToneMappingContrastRecoveryChanged();
+    emitNotifySignals(true);
     emit placeboChanged();
 }
 

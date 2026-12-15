@@ -1,7 +1,7 @@
 #include "psnaccountid.h"
 #include "jsonrequester.h"
 
-#include <qjsonobject.h>
+#include <QJsonObject>
 #include <QObject>
 #include <QDebug>
 PSNAccountID::PSNAccountID(Settings *settings, QObject *parent)
@@ -12,7 +12,7 @@ PSNAccountID::PSNAccountID(Settings *settings, QObject *parent)
 }
 
 void PSNAccountID::GetPsnAccountId(QString redirectCode) {
-    QString body = QString("grant_type=authorization_code&code=%1&scope=psn:clientapp referenceDataService:countryConfig.read pushNotification:webSocket.desktop.connect sessionManager:remotePlaySession.system.update&redirect_uri=https://remoteplay.dl.playstation.net/remoteplay/redirect&").arg(redirectCode);
+    QString body = PSNAuth::TokenRequestBody(QStringLiteral("authorization_code"), QStringLiteral("code"), redirectCode);
     JsonRequester* requester = new JsonRequester(this);
     connect(requester, &JsonRequester::requestFinished, this, &PSNAccountID::handleAccessTokenResponse);
     connect(requester, &JsonRequester::requestError, this, &PSNAccountID::handleErrorResponse);
@@ -21,15 +21,12 @@ void PSNAccountID::GetPsnAccountId(QString redirectCode) {
 
 void PSNAccountID::handleAccessTokenResponse(const QString& url, const QJsonDocument& jsonDocument) {
     QJsonObject object = jsonDocument.object();
-    QString access_token = object.value("access_token").toString();
-    QString refresh_token = object.value("refresh_token").toString();
-    QDateTime currentTime = QDateTime::currentDateTime();
-    auto secondsLeft = object.value("expires_in").toInt();
-    QDateTime expiry = currentTime.addSecs(secondsLeft);
-    QString access_token_expiry = expiry.toString(settings->GetTimeFormat());
-    settings->SetPsnAuthToken(access_token);
-    settings->SetPsnRefreshToken(std::move(refresh_token));
-    settings->SetPsnAuthTokenExpiry(std::move(access_token_expiry));
+    if (!PSNAuth::StoreTokenResponse(settings, object)) {
+        emit AccountIDError(QStringLiteral("[E] : Url (%1) returned an invalid token response").arg(url));
+        emit Finished();
+        return;
+    }
+    const QString access_token = object.value("access_token").toString();
 
     QString accountInfoUrl = QString("%1/%2").arg(PSNAuth::TOKEN_URL).arg(access_token);
     JsonRequester* requester = new JsonRequester(this);
@@ -41,13 +38,22 @@ void PSNAccountID::handleAccessTokenResponse(const QString& url, const QJsonDocu
 void PSNAccountID::handUserIDResponse(const QString& url, const QJsonDocument& jsonDocument) {
     QJsonObject object = jsonDocument.object();
     QString user_id = object.value("user_id").toString();
-    QByteArray byte_representation = to_bytes_little_endian(std::stoll(user_id.toStdString()), 8);
+    bool ok = false;
+    const qlonglong user_id_value = user_id.toLongLong(&ok);
+    if (!ok) {
+        emit AccountIDError(QStringLiteral("[E] : Url (%1) returned an invalid user id").arg(url));
+        emit Finished();
+        return;
+    }
+    QByteArray byte_representation = to_bytes_little_endian(user_id_value, 8);
     settings->SetPsnAccountId(byte_representation.toBase64());
     emit AccountIDResponse(byte_representation.toBase64());
     emit Finished();
 }
 
 void PSNAccountID::handleErrorResponse(const QString& url, const QString& error, const QNetworkReply::NetworkError& err) {
-    emit AccountIDError(url, error);
+    Q_UNUSED(url);
+    Q_UNUSED(err);
+    emit AccountIDError(error);
     emit Finished();
 }

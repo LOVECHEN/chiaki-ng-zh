@@ -92,6 +92,8 @@ SDeck *sdeck_new()
 
 int sdeck_haptic_init(SDeck *sdeck, int samples)
 {
+	// 重复初始化时先释放旧的，避免泄漏
+	sdeck_haptic_fini(sdeck);
 	sdeck->freqfinder = freqfinder_new(samples);
 	if (!sdeck->freqfinder)
 		return -1;
@@ -111,13 +113,28 @@ void sdeck_haptic_fini(SDeck *sdeck)
 FreqFinder *freqfinder_new(int samples)
 {
 	FreqFinder *freqfinder = fftw_malloc(sizeof(FreqFinder));
+	if (!freqfinder)
+		return NULL;
+	memset(freqfinder, 0, sizeof(FreqFinder));
 	freqfinder->N = samples;
 	freqfinder->hann = hann_init(samples);
 	freqfinder->butterworth = butterworth_init();
 	freqfinder->pcm_data = fftw_malloc(2 * samples * sizeof(double));
 	freqfinder->freq_data = fftw_malloc((samples + 1) * sizeof(fftw_complex));
+	if (!freqfinder->hann || !freqfinder->butterworth || !freqfinder->pcm_data || !freqfinder->freq_data)
+		goto fail;
 	freqfinder->fft = fftw_plan_dft_r2c_1d(2 * samples, freqfinder->pcm_data, freqfinder->freq_data, FFTW_MEASURE);
+	if (!freqfinder->fft)
+		goto fail;
 	return freqfinder;
+fail:
+	// fftw_free(NULL) 是安全的
+	fftw_free(freqfinder->hann);
+	fftw_free(freqfinder->butterworth);
+	fftw_free(freqfinder->pcm_data);
+	fftw_free(freqfinder->freq_data);
+	fftw_free(freqfinder);
+	return NULL;
 }
 
 void haptic_free(FreqFinder *freqfinder)
@@ -155,15 +172,6 @@ void print_device(struct hid_device_info *cur_dev)
 	printf("\n");
 }
 
-void print_devices(struct hid_device_info *cur_dev)
-{
-	while (cur_dev)
-	{
-		print_device(cur_dev);
-		cur_dev = cur_dev->next;
-	}
-}
-
 hid_device *is_steam_deck()
 {
 
@@ -187,7 +195,7 @@ hid_device *is_steam_deck()
 			(!usage || cur_dev->usage == usage) &&
 			(serial_wstr[0] == L'\0' || wcscmp(cur_dev->serial_number, serial_wstr) == 0))
 		{
-			strncpy(devpath, cur_dev->path, MAX_STR); // save it!
+			strncpy(devpath, cur_dev->path, MAX_STR - 1); // save it! 留最后一字节作 NUL 结尾
 			print_device(cur_dev);
 		}
 		cur_dev = cur_dev->next;
@@ -213,24 +221,11 @@ hid_device *is_steam_deck()
 	return handle;
 }
 
-void print_steam_deck_controls(SDControls *sdc)
-{
-	printf("\nSteam Deck acceleration x: %d\n", sdc->accel_x);
-	printf("Steam Deck acceleration y: %d\n", sdc->accel_y);
-	printf("Steam Deck acceleration z: %d\n", sdc->accel_z);
-	printf("Steam Deck gyro x (pitch): %d\n", sdc->gyro_x);
-	printf("Steam Deck gyro y (yaw): %d\n", sdc->gyro_y);
-	printf("Steam Deck gyro z (roll): %d\n", sdc->gyro_z);
-	printf("Steam Deck orientation w: %d\n", sdc->orient_w);
-	printf("Steam Deck orientation x: %d\n", sdc->orient_x);
-	printf("Steam Deck orientation y: %d\n", sdc->orient_y);
-	printf("Steam Deck orientation z: %d\n", sdc->orient_z);
-	printf("\n");
-}
-
 double *hann_init(int N) // calc hann coefficients (once per array size and can then be reused)
 {
 	double *han = fftw_malloc(N * sizeof(double));
+	if (!han)
+		return NULL;
 	for (int i = 0; i < N; i++)
 		han[i] = 0.5 * (1 - cos(2 * M_PI * i / (N - 1)));
 	return han;
@@ -238,6 +233,8 @@ double *hann_init(int N) // calc hann coefficients (once per array size and can 
 double *butterworth_init()
 {
 	double *butterworth = fftw_malloc(5 * sizeof(double));
+	if (!butterworth)
+		return NULL;
 	const double ff = STEAM_DECK_CUTOFF_FREQ / STEAM_DECK_HAPTIC_SAMPLING_FREQ;
 	const double ita = 1.0/tan(M_PI * ff);
 	const double q = sqrt(2.0);
@@ -345,50 +342,13 @@ int get_data(FreqFinder *freqfinder, int16_t *buf, const int num_elements)
 	return 0;
 }
 
-void find_repeat(double * data, const int num_samples, const double frequency, const int sampling_rate, const double avg_min, double * total_avg, int * repeat_count)
-{
-	int counter = 0;
-	int interval_length = sampling_rate / frequency;
-	double avg = 0;
-	const int repeat_max = 20;
-	*total_avg = 0;
-	*repeat_count = 0;
-	// printf("\ninterval length is %i, num_samples is: %i\n", interval_length, num_samples);
-	for (int i = 0; i < num_samples; i++)
-	{
-		avg += fabs(data[i]);
-		if ((i + 1) % interval_length == 0)
-		{
-			avg /= interval_length;
-			if (avg > avg_min)
-			{
-				(*repeat_count)++;
-				(*total_avg) += avg;
-			}
-			avg = 0; 
-		}
-	}
-	if ((*repeat_count) == 0)
-	{
-		int leftover = num_samples % interval_length;
-		if (leftover)
-			avg /= leftover;
-		if(avg < avg_min)
-			return;
-		(*repeat_count) = 1;
-		(*total_avg) = avg;
-	}
-	(*total_avg) /= (*repeat_count);
-	(*repeat_count) = ((*repeat_count) > repeat_max) ? repeat_max : (*repeat_count); 
-}
-
 int play_pcm_haptic(SDeck *sdeck, uint8_t position, int16_t *buf, const int num_elements, const int sampling_rate)
 {
 	uint32_t interval = 0;
 	const int avg_min = 50; // don't play samples that are less than 1% volume
 	int repeat = 0;
 	int32_t playtime = 0;
-	double freq = 0, avg = 0, ratio = 0, freq_power = 0;
+	double freq = 0, avg = 0, freq_power = 0;
 	if (get_data(sdeck->freqfinder, buf, num_elements))
 		return -1;
 	// interval in microseconds

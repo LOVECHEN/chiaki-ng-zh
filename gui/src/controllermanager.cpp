@@ -208,7 +208,8 @@ void ControllerManager::UpdateAvailableControllers()
 			continue;
 
 		// We'll try to identify pads with Motion Control
-		SDL_JoystickGUID guid = SDL_JoystickGetGUID(SDL_JoystickOpen(i));
+		// 按设备索引取 GUID，不打开手柄（打开后不关闭会泄漏引用计数）
+		SDL_JoystickGUID guid = SDL_JoystickGetDeviceGUID(i);
 		char guid_str[256];
 		SDL_JoystickGetGUIDString(guid, guid_str, sizeof(guid_str));
 
@@ -500,7 +501,7 @@ void Controller::UpdateState(SDL_Event event)
 }
 
 inline bool Controller::HandleButtonEvent(SDL_ControllerButtonEvent event) {
-	ChiakiControllerButton ps_btn;
+	ChiakiControllerButton ps_btn = static_cast<ChiakiControllerButton>(0);
 	switch(event.button)
 	{
 		case SDL_CONTROLLER_BUTTON_A:
@@ -549,8 +550,18 @@ inline bool Controller::HandleButtonEvent(SDL_ControllerButtonEvent event) {
 			ps_btn = CHIAKI_CONTROLLER_BUTTON_PS;
 			break;
 		case SDL_CONTROLLER_BUTTON_MISC1:
-			micbutton_push = true;
-			break;
+			// 麦克风键不映射到手柄按钮：按下时记下，松开时发 MicButtonPush
+			if(event.type == SDL_CONTROLLERBUTTONDOWN)
+			{
+				micbutton_push = true;
+				return true;
+			}
+			if(micbutton_push)
+			{
+				micbutton_push = false;
+				emit MicButtonPush();
+			}
+			return false;
 		case SDL_CONTROLLER_BUTTON_PADDLE1:
 			return false;
 		case SDL_CONTROLLER_BUTTON_PADDLE2:
@@ -568,21 +579,9 @@ inline bool Controller::HandleButtonEvent(SDL_ControllerButtonEvent event) {
 			return false;
 		}
 	if(event.type == SDL_CONTROLLERBUTTONDOWN)
-	{
-		if(!micbutton_push)
-			state.buttons |= ps_btn;
-	}
+		state.buttons |= ps_btn;
 	else
-	{
-		if(micbutton_push)
-		{
-			micbutton_push = false;
-			emit MicButtonPush();
-			return false;
-		}
-		else
-			state.buttons &= ~ps_btn;
-	}
+		state.buttons &= ~ps_btn;
 	return true;
 }
 

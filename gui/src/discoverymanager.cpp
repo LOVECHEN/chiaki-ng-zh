@@ -290,7 +290,7 @@ void DiscoveryManager::SendWakeup(const QString &host, const QByteArray &regist_
 		CHIAKI_LOGE(&log, "DiscoveryManager got invalid regist key for wakeup");
 		throw Exception("Invalid regist key");
 	}
-	char *ipv6 = strchr(host.toUtf8().data(), ':');
+	const bool ipv6 = host.contains(':');
 	ChiakiErrorCode err;
 	if(ipv6)
 		err = chiaki_discovery_wakeup(&log, service_active_ipv6 ? &service_ipv6.discovery : nullptr, host.toUtf8().constData(), credential, ps5);
@@ -341,6 +341,7 @@ void DiscoveryManager::UpdateManualServices()
 
 		ManualService *s = new ManualService;
 		s->manager = this;
+		s->host = host;
 		manual_services[host] = s;
 
 		ChiakiDiscoveryServiceOptions options = {};
@@ -371,9 +372,10 @@ void DiscoveryManager::UpdateManualServices()
 		if(err != CHIAKI_ERR_SUCCESS)
 		{
 			CHIAKI_LOGE(&log, "DiscoveryManager failed to init manual discovery service for host: %s with error %s", qPrintable(host), chiaki_error_string(err));
-			manual_services.remove(host);
+			delete manual_services.take(host);
 			continue;
 		}
+		s->inited = true;
 	}
 }
 
@@ -385,9 +387,20 @@ class DiscoveryManagerPrivate
 			QMetaObject::invokeMethod(discovery_manager, "DiscoveryServiceHosts", Qt::ConnectionType::QueuedConnection, Q_ARG(QList<DiscoveryHost>, hosts));
 		}
 
-		static void DiscoveryServiceManualHost(DiscoveryManager *discovery_manager)
+		// 在发现线程中调用：结果投递到主线程再写入 ManualService，避免与 GetHosts() 并发读写
+		static void DiscoveryServiceManualHost(ManualService *s, bool discovered, const DiscoveryHost &discovery_host)
 		{
-			QMetaObject::invokeMethod(discovery_manager, &DiscoveryManager::HostsUpdated);
+			DiscoveryManager *discovery_manager = s->manager;
+			const QString host = s->host;
+			QMetaObject::invokeMethod(discovery_manager, [discovery_manager, s, host, discovered, discovery_host]() {
+				// 投递期间该手动主机可能已被删除
+				if(discovery_manager->manual_services.value(host) != s)
+					return;
+				s->discovered = discovered;
+				if(discovered)
+					s->discovery_host = discovery_host;
+				emit discovery_manager->HostsUpdated();
+			}, Qt::QueuedConnection);
 		}
 };
 
@@ -404,7 +417,7 @@ static QList<DiscoveryHost> CreateHostsList(ChiakiDiscoveryHost *hosts, size_t h
 		o.target = chiaki_discovery_host_system_version_target(h);
 		o.state = h->state;
 		o.host_request_port = h->host_request_port;
-#define CONVERT_STRING(name) if(h->name) { o.name = QString::fromLocal8Bit(h->name); }
+#define CONVERT_STRING(name) if(h->name) { o.name = QString::fromUtf8(h->name); }
 		CHIAKI_DISCOVERY_HOST_STRING_FOREACH(CONVERT_STRING)
 #undef CONVERT_STRING
 		hosts_list.append(o);
@@ -421,8 +434,9 @@ static void DiscoveryServiceHostsCallback(ChiakiDiscoveryHost *hosts, size_t hos
 static void DiscoveryServiceHostsManualCallback(ChiakiDiscoveryHost *hosts, size_t hosts_count, void *user)
 {
 	ManualService *s = reinterpret_cast<ManualService *>(user);
-	s->discovered = hosts_count;
-	if(s->discovered)
-		s->discovery_host = CreateHostsList(hosts, hosts_count).at(0);
-	DiscoveryManagerPrivate::DiscoveryServiceManualHost(s->manager);
+	const bool discovered = hosts_count > 0;
+	DiscoveryHost discovery_host = {};
+	if(discovered)
+		discovery_host = CreateHostsList(hosts, hosts_count).at(0);
+	DiscoveryManagerPrivate::DiscoveryServiceManualHost(s, discovered, discovery_host);
 }

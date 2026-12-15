@@ -5,6 +5,9 @@
 #include <QSettings>
 
 RegisteredHost::RegisteredHost()
+	// 找不到主机时返回的默认对象也要有确定的值
+	: target(CHIAKI_TARGET_PS4_UNKNOWN),
+	rp_key_type(0)
 {
 	memset(rp_regist_key, 0, sizeof(rp_regist_key));
 	memset(rp_key, 0, sizeof(rp_key));

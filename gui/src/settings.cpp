@@ -11,6 +11,38 @@
 #include <chiaki/config.h>
 
 #define SETTINGS_VERSION 2
+
+// ---- 读写辅助：键名与默认值都由调用处给出，存储格式与原先逐个手写的版本一致 ----
+template<class T> static T rd(const QSettings &s, const QString &k, const T &d)
+{
+	return s.value(k, QVariant::fromValue(d)).template value<T>();
+}
+
+// 枚举以字符串存储：读不到或不认识的值都回落到默认值
+template<class E> static E rdEnum(const QSettings &s, const QString &k, const QMap<E, QString> &m, E d)
+{
+	return m.key(s.value(k, m[d]).toString(), d);
+}
+
+// QString::number(v, 'f', p) 与原来的 QString("%1").arg(v, 0, 'f', p) 输出完全相同
+static void wrFloat(QSettings &s, const QString &k, float v, int prec)
+{
+	s.setValue(k, QString::number(v, 'f', prec));
+}
+
+// placebo 的布尔项以 "yes"/"no" 存储；lower 为 true 时大小写不敏感（沿用各项原先的行为）
+static bool rdYesNo(const QSettings &s, const QString &k, bool def_yes, bool lower)
+{
+	QString value = s.value(k, def_yes ? "yes" : "no").toString();
+	if(lower)
+		value = value.toLower();
+	return value == "yes";
+}
+
+static void wrYesNo(QSettings &s, const QString &k, bool yes)
+{
+	s.setValue(k, yes ? "yes" : "no");
+}
 static const int PORT_GUESS_COUNT_DEFAULT = 75;
 static const int PORT_GUESS_SOCKS_DEFAULT = 250;
 
@@ -24,23 +56,11 @@ static const QMap<PlaceboFrameMixer, QString> placebo_frame_mixer_values = {
 
 static const PlaceboFrameMixer placebo_frame_mixer_default = PlaceboFrameMixer::None;
 
-static const QMap<QString, PlaceboFrameMixer> placebo_frame_mixer_lookup = {
-	{ "none", PlaceboFrameMixer::None },
-	{ "oversample", PlaceboFrameMixer::Oversample },
-	{ "hermite", PlaceboFrameMixer::Hermite },
-	{ "linear", PlaceboFrameMixer::Linear },
-	{ "cubic", PlaceboFrameMixer::Cubic },
-};
-
 static const QMap<PlaceboDeinterlacePreset, QString> placebo_deinterlace_preset_values = {
 	{ PlaceboDeinterlacePreset::Default, "default" },
 };
 
 static const PlaceboDeinterlacePreset placebo_deinterlace_preset_default = PlaceboDeinterlacePreset::Default;
-
-static const QMap<QString, PlaceboDeinterlacePreset> placebo_deinterlace_preset_lookup = {
-	{ "default", PlaceboDeinterlacePreset::Default },
-};
 
 static const QMap<PlaceboDeinterlaceAlgorithm, QString> placebo_deinterlace_algo_values = {
 	{ PlaceboDeinterlaceAlgorithm::Weave, "weave" },
@@ -50,13 +70,6 @@ static const QMap<PlaceboDeinterlaceAlgorithm, QString> placebo_deinterlace_algo
 };
 
 static const PlaceboDeinterlaceAlgorithm placebo_deinterlace_algo_default = PlaceboDeinterlaceAlgorithm::Yadif;
-
-static const QMap<QString, PlaceboDeinterlaceAlgorithm> placebo_deinterlace_algo_lookup = {
-	{ "weave", PlaceboDeinterlaceAlgorithm::Weave },
-	{ "bob", PlaceboDeinterlaceAlgorithm::Bob },
-	{ "yadif", PlaceboDeinterlaceAlgorithm::Yadif },
-	{ "bwdif", PlaceboDeinterlaceAlgorithm::Bwdif },
-};
 
 static const QString frame_mixer_key = QStringLiteral("settings/placebo_frame_mixer");
 
@@ -124,13 +137,36 @@ static void MigrateSettings(QSettings *settings)
 	}
 }
 
+static const QMap<PlaceboUpscaler, QString> placebo_upscaler_values = {
+	{ PlaceboUpscaler::None, "none" },
+	{ PlaceboUpscaler::Nearest, "nearest" },
+	{ PlaceboUpscaler::Bilinear, "bilinear" },
+	{ PlaceboUpscaler::Oversample, "oversample" },
+	{ PlaceboUpscaler::Bicubic, "bicubic" },
+	{ PlaceboUpscaler::Gaussian, "gaussian" },
+	{ PlaceboUpscaler::CatmullRom, "catmull_rom" },
+	{ PlaceboUpscaler::Lanczos, "lanczos" },
+	{ PlaceboUpscaler::EwaLanczos, "ewa_lanczos" },
+	{ PlaceboUpscaler::EwaLanczosSharp, "ewa_lanczossharp" },
+	{ PlaceboUpscaler::EwaLanczos4Sharpest, "ewa_lanczos4sharpest" },
+	{ PlaceboUpscaler::FSR, "fsr" },
+	{ PlaceboUpscaler::FSRCNNX8, "fsrcnnx_x2_8_0_4_1" },
+	{ PlaceboUpscaler::FSRCNNX16, "fsrcnnx_x2_16_0_4_1" },
+};
+
+// B29：getter 的默认值与首次初始化写入的值统一为同一组常量
+static const PlaceboUpscaler placebo_upscaler_default = PlaceboUpscaler::EwaLanczos;
+// 用 double 写入，与原先 setValue(..., 0.3) 存出的文本一致
+static const double placebo_contrast_recovery_default = 0.3;
+static const double placebo_peak_percentile_default = 99.995;
+
 static void InitializePlaceboSettings(QSettings *settings)
 {
 	if(settings->contains("placebo_settings/version"))
 		return;
 	settings->beginGroup("placebo_settings");
 	settings->setValue("version", "0");
-	settings->setValue("upscaler", "ewa_lanczos");
+	settings->setValue("upscaler", placebo_upscaler_values[placebo_upscaler_default]);
 	settings->setValue("deinterlace", "no");
 	settings->setValue("deinterlace_preset", "default");
 	settings->setValue("deinterlace_algo", "yadif");
@@ -138,8 +174,8 @@ static void InitializePlaceboSettings(QSettings *settings)
 	settings->setValue("deband", "yes");
 	settings->setValue("peak_detect_preset", "high_quality");
 	settings->setValue("color_map_preset", "high_quality");
-	settings->setValue("contrast_recovery", 0.3);
-	settings->setValue("peak_percentile", 99.995);
+	settings->setValue("contrast_recovery", placebo_contrast_recovery_default);
+	settings->setValue("peak_percentile", placebo_peak_percentile_default);
 	settings->endGroup();
 }
 
@@ -161,12 +197,12 @@ static void MigrateLegacyFrameMixerSetting(QSettings *settings, QSettings *place
 		placebo_settings->endGroup();
 		return;
 	}
-	const auto it = placebo_frame_mixer_lookup.constFind(legacy);
-	if (it == placebo_frame_mixer_lookup.constEnd()) {
+	// 值表是一一对应的，认识的旧值原样迁移
+	if (!placebo_frame_mixer_values.values().contains(legacy)) {
 		placebo_settings->endGroup();
 		return;
 	}
-	const QString mapped = placebo_frame_mixer_values[it.value()];
+	const QString mapped = legacy;
 
 	auto apply_frame_mixer = [&](QSettings &target) {
 		if (!allowOverwrite && target.contains(frame_mixer_key))
@@ -224,6 +260,19 @@ static void MigrateControllerMappings(QSettings *settings)
 		mappings.append(mapping);
 	}
 	settings->endArray();
+
+	// 只有存在旧的 guid 字段或十进制 vid:pid 时才需要回写（避免每次启动都重写整个数组）
+	bool needs_migration = false;
+	for(const auto &mapping : mappings)
+	{
+		if(mapping.contains("guid"))
+			needs_migration = true;
+		const QString vidpid = mapping.value("vidpid");
+		if(vidpid.contains(":") && !vidpid.contains("x"))
+			needs_migration = true;
+	}
+	if(!needs_migration)
+		return;
 
 	settings->beginWriteArray("controller_mappings");
 	int i=0;
@@ -438,8 +487,7 @@ static const RumbleHapticsIntensity intensity_default = RumbleHapticsIntensity::
 
 RumbleHapticsIntensity Settings::GetRumbleHapticsIntensity() const
 {
-	auto s = settings.value("settings/rumble_haptics_intensity", intensities[intensity_default]).toString();
-	return intensities.key(s, intensity_default);
+	return rdEnum(settings, "settings/rumble_haptics_intensity", intensities, intensity_default);
 }
 
 void Settings::SetRumbleHapticsIntensity(RumbleHapticsIntensity intensity)
@@ -458,50 +506,6 @@ static const ChiakiVideoResolutionPreset resolution_default_ps4 = CHIAKI_VIDEO_R
 static const ChiakiVideoResolutionPreset resolution_default_ps5_local = CHIAKI_VIDEO_RESOLUTION_PRESET_1080p;
 static const ChiakiVideoResolutionPreset resolution_default_ps5_remote = CHIAKI_VIDEO_RESOLUTION_PRESET_720p;
 
-ChiakiVideoResolutionPreset Settings::GetResolutionLocalPS4() const
-{
-	auto s = settings.value("settings/resolution_local_ps4", resolutions[resolution_default_ps4]).toString();
-	return resolutions.key(s, resolution_default_ps4);
-}
-
-ChiakiVideoResolutionPreset Settings::GetResolutionRemotePS4() const
-{
-	auto s = settings.value("settings/resolution_remote_ps4", resolutions[resolution_default_ps4]).toString();
-	return resolutions.key(s, resolution_default_ps4);
-}
-
-ChiakiVideoResolutionPreset Settings::GetResolutionLocalPS5() const
-{
-	auto s = settings.value("settings/resolution_local_ps5", resolutions[resolution_default_ps5_local]).toString();
-	return resolutions.key(s, resolution_default_ps5_local);
-}
-
-ChiakiVideoResolutionPreset Settings::GetResolutionRemotePS5() const
-{
-	auto s = settings.value("settings/resolution_remote_ps5", resolutions[resolution_default_ps5_remote]).toString();
-	return resolutions.key(s, resolution_default_ps5_remote);
-}
-
-void Settings::SetResolutionLocalPS4(ChiakiVideoResolutionPreset resolution)
-{
-	settings.setValue("settings/resolution_local_ps4", resolutions[resolution]);
-}
-
-void Settings::SetResolutionRemotePS4(ChiakiVideoResolutionPreset resolution)
-{
-	settings.setValue("settings/resolution_remote_ps4", resolutions[resolution]);
-}
-
-void Settings::SetResolutionLocalPS5(ChiakiVideoResolutionPreset resolution)
-{
-	settings.setValue("settings/resolution_local_ps5", resolutions[resolution]);
-}
-
-void Settings::SetResolutionRemotePS5(ChiakiVideoResolutionPreset resolution)
-{
-	settings.setValue("settings/resolution_remote_ps5", resolutions[resolution]);
-}
-
 static const QMap<ChiakiVideoFPSPreset, int> fps_values = {
 	{ CHIAKI_VIDEO_FPS_PRESET_30, 30 },
 	{ CHIAKI_VIDEO_FPS_PRESET_60, 60 }
@@ -509,89 +513,81 @@ static const QMap<ChiakiVideoFPSPreset, int> fps_values = {
 
 static const ChiakiVideoFPSPreset fps_default = CHIAKI_VIDEO_FPS_PRESET_60;
 
-ChiakiVideoFPSPreset Settings::GetFPSLocalPS4() const
+// 本地/远程 × PS4/PS5 四组视频参数的键名和默认值
+struct VideoSlot
 {
-	auto v = settings.value("settings/fps_local_ps4", fps_values[fps_default]).toInt();
+	const char *resolution_key;
+	const char *fps_key;
+	const char *bitrate_key;
+	ChiakiVideoResolutionPreset resolution_default;
+};
+
+enum VideoSlotIndex { VideoSlotLocalPS4, VideoSlotRemotePS4, VideoSlotLocalPS5, VideoSlotRemotePS5 };
+
+static const VideoSlot video_slots[] = {
+	{ "settings/resolution_local_ps4", "settings/fps_local_ps4", "settings/bitrate_local_ps4", resolution_default_ps4 },
+	{ "settings/resolution_remote_ps4", "settings/fps_remote_ps4", "settings/bitrate_remote_ps4", resolution_default_ps4 },
+	{ "settings/resolution_local_ps5", "settings/fps_local_ps5", "settings/bitrate_local_ps5", resolution_default_ps5_local },
+	{ "settings/resolution_remote_ps5", "settings/fps_remote_ps5", "settings/bitrate_remote_ps5", resolution_default_ps5_remote },
+};
+
+static ChiakiVideoResolutionPreset rdResolution(const QSettings &s, VideoSlotIndex slot)
+{
+	return rdEnum(s, video_slots[slot].resolution_key, resolutions, video_slots[slot].resolution_default);
+}
+
+static void wrResolution(QSettings &s, VideoSlotIndex slot, ChiakiVideoResolutionPreset resolution)
+{
+	s.setValue(video_slots[slot].resolution_key, resolutions[resolution]);
+}
+
+static ChiakiVideoFPSPreset rdFPS(const QSettings &s, VideoSlotIndex slot)
+{
+	auto v = s.value(video_slots[slot].fps_key, fps_values[fps_default]).toInt();
 	return fps_values.key(v, fps_default);
 }
 
-ChiakiVideoFPSPreset Settings::GetFPSRemotePS4() const
+static void wrFPS(QSettings &s, VideoSlotIndex slot, ChiakiVideoFPSPreset fps)
 {
-	auto v = settings.value("settings/fps_remote_ps4", fps_values[fps_default]).toInt();
-	return fps_values.key(v, fps_default);
+	s.setValue(video_slots[slot].fps_key, fps_values[fps]);
 }
 
-ChiakiVideoFPSPreset Settings::GetFPSLocalPS5() const
+static unsigned int rdBitrate(const QSettings &s, VideoSlotIndex slot)
 {
-	auto v = settings.value("settings/fps_local_ps5", fps_values[fps_default]).toInt();
-	return fps_values.key(v, fps_default);
+	return s.value(video_slots[slot].bitrate_key, 0).toUInt();
 }
 
-ChiakiVideoFPSPreset Settings::GetFPSRemotePS5() const
+static void wrBitrate(QSettings &s, VideoSlotIndex slot, unsigned int bitrate)
 {
-	auto v = settings.value("settings/fps_remote_ps5", fps_values[fps_default]).toInt();
-	return fps_values.key(v, fps_default);
+	s.setValue(video_slots[slot].bitrate_key, bitrate);
 }
 
-void Settings::SetFPSLocalPS4(ChiakiVideoFPSPreset fps)
-{
-	settings.setValue("settings/fps_local_ps4", fps_values[fps]);
-}
+ChiakiVideoResolutionPreset Settings::GetResolutionLocalPS4() const		{ return rdResolution(settings, VideoSlotLocalPS4); }
+ChiakiVideoResolutionPreset Settings::GetResolutionRemotePS4() const	{ return rdResolution(settings, VideoSlotRemotePS4); }
+ChiakiVideoResolutionPreset Settings::GetResolutionLocalPS5() const		{ return rdResolution(settings, VideoSlotLocalPS5); }
+ChiakiVideoResolutionPreset Settings::GetResolutionRemotePS5() const	{ return rdResolution(settings, VideoSlotRemotePS5); }
+void Settings::SetResolutionLocalPS4(ChiakiVideoResolutionPreset resolution)	{ wrResolution(settings, VideoSlotLocalPS4, resolution); }
+void Settings::SetResolutionRemotePS4(ChiakiVideoResolutionPreset resolution)	{ wrResolution(settings, VideoSlotRemotePS4, resolution); }
+void Settings::SetResolutionLocalPS5(ChiakiVideoResolutionPreset resolution)	{ wrResolution(settings, VideoSlotLocalPS5, resolution); }
+void Settings::SetResolutionRemotePS5(ChiakiVideoResolutionPreset resolution)	{ wrResolution(settings, VideoSlotRemotePS5, resolution); }
 
-void Settings::SetFPSRemotePS4(ChiakiVideoFPSPreset fps)
-{
-	settings.setValue("settings/fps_remote_ps4", fps_values[fps]);
-}
+ChiakiVideoFPSPreset Settings::GetFPSLocalPS4() const	{ return rdFPS(settings, VideoSlotLocalPS4); }
+ChiakiVideoFPSPreset Settings::GetFPSRemotePS4() const	{ return rdFPS(settings, VideoSlotRemotePS4); }
+ChiakiVideoFPSPreset Settings::GetFPSLocalPS5() const	{ return rdFPS(settings, VideoSlotLocalPS5); }
+ChiakiVideoFPSPreset Settings::GetFPSRemotePS5() const	{ return rdFPS(settings, VideoSlotRemotePS5); }
+void Settings::SetFPSLocalPS4(ChiakiVideoFPSPreset fps)		{ wrFPS(settings, VideoSlotLocalPS4, fps); }
+void Settings::SetFPSRemotePS4(ChiakiVideoFPSPreset fps)	{ wrFPS(settings, VideoSlotRemotePS4, fps); }
+void Settings::SetFPSLocalPS5(ChiakiVideoFPSPreset fps)		{ wrFPS(settings, VideoSlotLocalPS5, fps); }
+void Settings::SetFPSRemotePS5(ChiakiVideoFPSPreset fps)	{ wrFPS(settings, VideoSlotRemotePS5, fps); }
 
-void Settings::SetFPSLocalPS5(ChiakiVideoFPSPreset fps)
-{
-	settings.setValue("settings/fps_local_ps5", fps_values[fps]);
-}
-
-void Settings::SetFPSRemotePS5(ChiakiVideoFPSPreset fps)
-{
-	settings.setValue("settings/fps_remote_ps5", fps_values[fps]);
-}
-
-unsigned int Settings::GetBitrateLocalPS4() const
-{
-	return settings.value("settings/bitrate_local_ps4", 0).toUInt();
-}
-
-unsigned int Settings::GetBitrateRemotePS4() const
-{
-	return settings.value("settings/bitrate_remote_ps4", 0).toUInt();
-}
-
-unsigned int Settings::GetBitrateLocalPS5() const
-{
-	return settings.value("settings/bitrate_local_ps5", 0).toUInt();
-}
-
-unsigned int Settings::GetBitrateRemotePS5() const
-{
-	return settings.value("settings/bitrate_remote_ps5", 0).toUInt();
-}
-
-void Settings::SetBitrateLocalPS4(unsigned int bitrate)
-{
-	settings.setValue("settings/bitrate_local_ps4", bitrate);
-}
-
-void Settings::SetBitrateRemotePS4(unsigned int bitrate)
-{
-	settings.setValue("settings/bitrate_remote_ps4", bitrate);
-}
-
-void Settings::SetBitrateLocalPS5(unsigned int bitrate)
-{
-	settings.setValue("settings/bitrate_local_ps5", bitrate);
-}
-
-void Settings::SetBitrateRemotePS5(unsigned int bitrate)
-{
-	settings.setValue("settings/bitrate_remote_ps5", bitrate);
-}
+unsigned int Settings::GetBitrateLocalPS4() const	{ return rdBitrate(settings, VideoSlotLocalPS4); }
+unsigned int Settings::GetBitrateRemotePS4() const	{ return rdBitrate(settings, VideoSlotRemotePS4); }
+unsigned int Settings::GetBitrateLocalPS5() const	{ return rdBitrate(settings, VideoSlotLocalPS5); }
+unsigned int Settings::GetBitrateRemotePS5() const	{ return rdBitrate(settings, VideoSlotRemotePS5); }
+void Settings::SetBitrateLocalPS4(unsigned int bitrate)		{ wrBitrate(settings, VideoSlotLocalPS4, bitrate); }
+void Settings::SetBitrateRemotePS4(unsigned int bitrate)	{ wrBitrate(settings, VideoSlotRemotePS4, bitrate); }
+void Settings::SetBitrateLocalPS5(unsigned int bitrate)		{ wrBitrate(settings, VideoSlotLocalPS5, bitrate); }
+void Settings::SetBitrateRemotePS5(unsigned int bitrate)	{ wrBitrate(settings, VideoSlotRemotePS5, bitrate); }
 
 static const QMap<ChiakiCodec, QString> codecs = {
 	{ CHIAKI_CODEC_H264, "h264" },
@@ -611,22 +607,19 @@ static ChiakiCodec clampCodecForBackend(RenderBackend backend, ChiakiCodec codec
 
 ChiakiCodec Settings::GetCodecPS4() const
 {
-	auto v = settings.value("settings/codec_ps4", codecs[codec_default_ps4]).toString();
-	auto codec = codecs.key(v, codec_default_ps4);
+	auto codec = rdEnum(settings, "settings/codec_ps4", codecs, codec_default_ps4);
 	return codec;
 }
 
 ChiakiCodec Settings::GetCodecLocalPS5() const
 {
-	auto v = settings.value("settings/codec_local_ps5", codecs[codec_default_ps5]).toString();
-	auto codec = codecs.key(v, codec_default_ps5);
+	auto codec = rdEnum(settings, "settings/codec_local_ps5", codecs, codec_default_ps5);
 	return clampCodecForBackend(GetRenderBackend(), codec);
 }
 
 ChiakiCodec Settings::GetCodecRemotePS5() const
 {
-	auto v = settings.value("settings/codec_remote_ps5", codecs[codec_default_ps5]).toString();
-	auto codec = codecs.key(v, codec_default_ps5);
+	auto codec = rdEnum(settings, "settings/codec_remote_ps5", codecs, codec_default_ps5);
 	return clampCodecForBackend(GetRenderBackend(), codec);
 }
 
@@ -652,29 +645,25 @@ unsigned int Settings::GetAudioBufferSizeDefault() const
 
 unsigned int Settings::GetAudioBufferSizeRaw() const
 {
-	return settings.value("settings/audio_buffer_size", 0).toUInt();
+	return rd<uint>(settings, "settings/audio_buffer_size", 0);
 }
 
+#if CHIAKI_LIB_ENABLE_PI_DECODER
 static const QMap<Decoder, QString> decoder_values = {
 	{ Decoder::Ffmpeg, "ffmpeg" },
 	{ Decoder::Pi, "pi" }
 };
 
 static const Decoder decoder_default = Decoder::Pi;
+#endif
 
 Decoder Settings::GetDecoder() const
 {
 #if CHIAKI_LIB_ENABLE_PI_DECODER
-	auto v = settings.value("settings/decoder", decoder_values[decoder_default]).toString();
-	return decoder_values.key(v, decoder_default);
+	return rdEnum(settings, "settings/decoder", decoder_values, decoder_default);
 #else
 	return Decoder::Ffmpeg;
 #endif
-}
-
-void Settings::SetDecoder(Decoder decoder)
-{
-	settings.setValue("settings/decoder", decoder_values[decoder]);
 }
 
 static const QMap<PlaceboPreset, QString> placebo_preset_values = {
@@ -690,8 +679,7 @@ static const PlaceboPreset placebo_preset_default = PlaceboPreset::HighQuality;
 
 PlaceboPreset Settings::GetPlaceboPreset() const
 {
-	auto v = settings.value("settings/placebo_preset", placebo_preset_values[placebo_preset_default]).toString();
-	return placebo_preset_values.key(v, placebo_preset_default);
+	return rdEnum(settings, "settings/placebo_preset", placebo_preset_values, placebo_preset_default);
 }
 
 void Settings::SetPlaceboPreset(PlaceboPreset preset)
@@ -708,8 +696,7 @@ static const RenderBackend render_backend_default = RenderBackend::Vulkan;
 
 RenderBackend Settings::GetRenderBackend() const
 {
-	auto v = settings.value("settings/render_backend", render_backend_values[render_backend_default]).toString();
-	return render_backend_values.key(v, render_backend_default);
+	return rdEnum(settings, "settings/render_backend", render_backend_values, render_backend_default);
 }
 
 void Settings::SetRenderBackend(RenderBackend backend)
@@ -730,12 +717,12 @@ void Settings::Sync()
 
 float Settings::GetZoomFactor() const
 {
-	return settings.value("settings/zoom_factor", -1).toFloat();
+	return rd<float>(settings, "settings/zoom_factor", -1);
 }
 
 void Settings::SetZoomFactor(float factor)
 {
-	settings.setValue("settings/zoom_factor", QString("%1").arg(factor, 0, 'f', 2));
+	wrFloat(settings, "settings/zoom_factor", factor, 2);
 }
 
 float Settings::GetPacketLossReportedMax() const
@@ -749,7 +736,7 @@ float Settings::GetPacketLossReportedMax() const
 
 void Settings::SetPacketLossReportedMax(float reported_max)
 {
-	settings.setValue("settings/packet_loss_reported_max", QString("%1").arg(reported_max, 0, 'f', 2));
+	wrFloat(settings, "settings/packet_loss_reported_max", reported_max, 2);
 }
 
 static const QMap<WindowType, QString> window_type_values = {
@@ -774,7 +761,7 @@ void Settings::SetWindowType(WindowType type)
 
 uint Settings::GetCustomResolutionWidth() const
 {
-	return settings.value("settings/custom_resolution_width", 1920).toUInt();
+	return rd<uint>(settings, "settings/custom_resolution_width", 1920);
 }
 
 void Settings::SetCustomResolutionWidth(uint width)
@@ -784,7 +771,7 @@ void Settings::SetCustomResolutionWidth(uint width)
 
 uint Settings::GetCustomResolutionHeight() const
 {
-	return settings.value("settings/custom_resolution_length", 1080).toUInt();
+	return rd<uint>(settings, "settings/custom_resolution_length", 1080);
 }
 
 void Settings::SetCustomResolutionHeight(uint length)
@@ -805,7 +792,7 @@ void Settings::SetAutoConnectHost(const QByteArray &mac)
 
 QString Settings::GetHardwareDecoder() const
 {
-	return settings.value("settings/hw_decoder", "auto").toString();
+	return rd<QString>(settings, "settings/hw_decoder", "auto");
 }
 
 void Settings::SetHardwareDecoder(const QString &hw_decoder)
@@ -815,7 +802,7 @@ void Settings::SetHardwareDecoder(const QString &hw_decoder)
 
 int Settings::GetAudioVolume() const
 {
-	return settings.value("settings/audio_volume", SDL_MIX_MAXVOLUME).toInt();
+	return rd<int>(settings, "settings/audio_volume", SDL_MIX_MAXVOLUME);
 }
 
 void Settings::SetAudioVolume(int volume)
@@ -856,7 +843,7 @@ void Settings::SetAudioBufferSize(unsigned int size)
 
 unsigned int Settings::GetWifiDroppedNotif() const
 {
-	return settings.value("settings/wifi_dropped_notif_percent", 3).toUInt();
+	return rd<uint>(settings, "settings/wifi_dropped_notif_percent", 3);
 }
 
 void Settings::SetWifiDroppedNotif(unsigned int percent)
@@ -866,7 +853,7 @@ void Settings::SetWifiDroppedNotif(unsigned int percent)
 
 bool Settings::GetPortGuessingEnabled() const
 {
-	return settings.value("settings/port_guessing_enabled", false).toBool();
+	return rd<bool>(settings, "settings/port_guessing_enabled", false);
 }
 
 void Settings::SetPortGuessingEnabled(bool enabled)
@@ -876,7 +863,7 @@ void Settings::SetPortGuessingEnabled(bool enabled)
 
 int Settings::GetPortGuessCount() const
 {
-	return settings.value("settings/port_guessing_count", PORT_GUESS_COUNT_DEFAULT).toInt();
+	return rd<int>(settings, "settings/port_guessing_count", PORT_GUESS_COUNT_DEFAULT);
 }
 
 void Settings::SetPortGuessCount(int count)
@@ -888,7 +875,7 @@ void Settings::SetPortGuessCount(int count)
 
 int Settings::GetPortGuessSocketCount() const
 {
-	return settings.value("settings/port_guessing_socket_count", PORT_GUESS_SOCKS_DEFAULT).toInt();
+	return rd<int>(settings, "settings/port_guessing_socket_count", PORT_GUESS_SOCKS_DEFAULT);
 }
 
 void Settings::SetPortGuessSocketCount(int count)
@@ -902,17 +889,17 @@ void Settings::SetPortGuessSocketCount(int count)
 
 bool Settings::GetSpeechProcessingEnabled() const
 {
-	return settings.value("settings/enable_speech_processing", false).toBool();
+	return rd<bool>(settings, "settings/enable_speech_processing", false);
 }
 
 int Settings::GetNoiseSuppressLevel() const
 {
-	return settings.value("settings/noise_suppress_level", 6).toInt();
+	return rd<int>(settings, "settings/noise_suppress_level", 6);
 }
 
 int Settings::GetEchoSuppressLevel() const
 {
-	return settings.value("settings/echo_suppress_level", 30).toInt();
+	return rd<int>(settings, "settings/echo_suppress_level", 30);
 }
 
 void Settings::SetSpeechProcessingEnabled(bool enabled)
@@ -980,7 +967,7 @@ void Settings::SetCurrentProfile(QString profile)
 
 bool Settings::GetKeyboardEnabled() const
 {
-	return settings.value("settings/keyboard_enabled", true).toBool();
+	return rd<bool>(settings, "settings/keyboard_enabled", true);
 }
 void Settings::SetKeyboardEnabled(bool enabled)
 {
@@ -989,7 +976,7 @@ void Settings::SetKeyboardEnabled(bool enabled)
 
 bool Settings::GetMouseTouchEnabled() const
 {
-	return settings.value("settings/mouse_touch_enabled", true).toBool();
+	return rd<bool>(settings, "settings/mouse_touch_enabled", true);
 }
 void Settings::SetMouseTouchEnabled(bool enabled)
 {
@@ -999,7 +986,7 @@ void Settings::SetMouseTouchEnabled(bool enabled)
 
 bool Settings::GetDpadTouchEnabled() const
 {
-	return settings.value("settings/dpad_touch_enabled", true).toBool();
+	return rd<bool>(settings, "settings/dpad_touch_enabled", true);
 }
 
 void Settings::SetDpadTouchEnabled(bool enabled)
@@ -1009,7 +996,7 @@ void Settings::SetDpadTouchEnabled(bool enabled)
 
 uint16_t Settings::GetDpadTouchIncrement() const
 {
-	return settings.value("settings/dpad_touch_increment", 30).toUInt();
+	return rd<uint>(settings, "settings/dpad_touch_increment", 30);
 }
 
 void Settings::SetDpadTouchIncrement(uint16_t increment)
@@ -1018,28 +1005,28 @@ void Settings::SetDpadTouchIncrement(uint16_t increment)
 }
 
 uint Settings::GetDpadTouchShortcut1() const {
-	return settings.value("settings/dpad_touch_shortcut1", 9).toUInt();
+	return rd<uint>(settings, "settings/dpad_touch_shortcut1", 9);
 }
 void Settings::SetDpadTouchShortcut1(uint button) {
 	settings.setValue("settings/dpad_touch_shortcut1", button);
 }
 
 uint Settings::GetDpadTouchShortcut2() const {
-	return settings.value("settings/dpad_touch_shortcut2", 10).toUInt();
+	return rd<uint>(settings, "settings/dpad_touch_shortcut2", 10);
 }
 void Settings::SetDpadTouchShortcut2(uint button) {
 	settings.setValue("settings/dpad_touch_shortcut2", button);
 }
 
 uint Settings::GetDpadTouchShortcut3() const {
-	return settings.value("settings/dpad_touch_shortcut3", 7).toUInt();
+	return rd<uint>(settings, "settings/dpad_touch_shortcut3", 7);
 }
 void Settings::SetDpadTouchShortcut3(uint button) {
 	settings.setValue("settings/dpad_touch_shortcut3", button);
 }
 
 uint Settings::GetDpadTouchShortcut4() const {
-	return settings.value("settings/dpad_touch_shortcut4", 0).toUInt();
+	return rd<uint>(settings, "settings/dpad_touch_shortcut4", 0);
 }
 void Settings::SetDpadTouchShortcut4(uint button) {
 	settings.setValue("settings/dpad_touch_shortcut4", button);
@@ -1047,7 +1034,7 @@ void Settings::SetDpadTouchShortcut4(uint button) {
 
 bool Settings::GetStreamMenuEnabled() const
 {
-	return settings.value("settings/stream_menu_enabled", true).toBool();
+	return rd<bool>(settings, "settings/stream_menu_enabled", true);
 }
 
 void Settings::SetStreamMenuEnabled(bool enabled)
@@ -1056,28 +1043,28 @@ void Settings::SetStreamMenuEnabled(bool enabled)
 }
 
 uint Settings::GetStreamMenuShortcut1() const {
-	return settings.value("settings/stream_menu_shortcut1", 9).toUInt();
+	return rd<uint>(settings, "settings/stream_menu_shortcut1", 9);
 }
 void Settings::SetStreamMenuShortcut1(uint button) {
 	settings.setValue("settings/stream_menu_shortcut1", button);
 }
 
 uint Settings::GetStreamMenuShortcut2() const {
-	return settings.value("settings/stream_menu_shortcut2", 10).toUInt();
+	return rd<uint>(settings, "settings/stream_menu_shortcut2", 10);
 }
 void Settings::SetStreamMenuShortcut2(uint button) {
 	settings.setValue("settings/stream_menu_shortcut2", button);
 }
 
 uint Settings::GetStreamMenuShortcut3() const {
-	return settings.value("settings/stream_menu_shortcut3", 11).toUInt();
+	return rd<uint>(settings, "settings/stream_menu_shortcut3", 11);
 }
 void Settings::SetStreamMenuShortcut3(uint button) {
 	settings.setValue("settings/stream_menu_shortcut3", button);
 }
 
 uint Settings::GetStreamMenuShortcut4() const {
-	return settings.value("settings/stream_menu_shortcut4", 12).toUInt();
+	return rd<uint>(settings, "settings/stream_menu_shortcut4", 12);
 }
 void Settings::SetStreamMenuShortcut4(uint button) {
 	settings.setValue("settings/stream_menu_shortcut4", button);
@@ -1093,48 +1080,34 @@ void Settings::SetPsnAccountId(QString account_id)
 	settings.setValue("settings/psn_account_id", account_id);
 }
 
-ChiakiConnectVideoProfile Settings::GetVideoProfileLocalPS4()
+static ChiakiConnectVideoProfile makeVideoProfile(ChiakiVideoResolutionPreset resolution, ChiakiVideoFPSPreset fps, unsigned int bitrate, ChiakiCodec codec)
 {
 	ChiakiConnectVideoProfile profile = {};
-	chiaki_connect_video_profile_preset(&profile, GetResolutionLocalPS4(), GetFPSLocalPS4());
-	unsigned int bitrate = GetBitrateLocalPS4();
+	chiaki_connect_video_profile_preset(&profile, resolution, fps);
 	if(bitrate)
 		profile.bitrate = bitrate;
-	profile.codec = GetCodecPS4();
+	profile.codec = codec;
 	return profile;
+}
+
+ChiakiConnectVideoProfile Settings::GetVideoProfileLocalPS4()
+{
+	return makeVideoProfile(GetResolutionLocalPS4(), GetFPSLocalPS4(), GetBitrateLocalPS4(), GetCodecPS4());
 }
 
 ChiakiConnectVideoProfile Settings::GetVideoProfileRemotePS4()
 {
-	ChiakiConnectVideoProfile profile = {};
-	chiaki_connect_video_profile_preset(&profile, GetResolutionRemotePS4(), GetFPSRemotePS4());
-	unsigned int bitrate = GetBitrateRemotePS4();
-	if(bitrate)
-		profile.bitrate = bitrate;
-	profile.codec = GetCodecPS4();
-	return profile;
+	return makeVideoProfile(GetResolutionRemotePS4(), GetFPSRemotePS4(), GetBitrateRemotePS4(), GetCodecPS4());
 }
 
 ChiakiConnectVideoProfile Settings::GetVideoProfileLocalPS5()
 {
-	ChiakiConnectVideoProfile profile = {};
-	chiaki_connect_video_profile_preset(&profile, GetResolutionLocalPS5(), GetFPSLocalPS5());
-	unsigned int bitrate = GetBitrateLocalPS5();
-	if(bitrate)
-		profile.bitrate = bitrate;
-	profile.codec = GetCodecLocalPS5();
-	return profile;
+	return makeVideoProfile(GetResolutionLocalPS5(), GetFPSLocalPS5(), GetBitrateLocalPS5(), GetCodecLocalPS5());
 }
 
 ChiakiConnectVideoProfile Settings::GetVideoProfileRemotePS5()
 {
-	ChiakiConnectVideoProfile profile = {};
-	chiaki_connect_video_profile_preset(&profile, GetResolutionRemotePS5(), GetFPSRemotePS5());
-	unsigned int bitrate = GetBitrateRemotePS5();
-	if(bitrate)
-		profile.bitrate = bitrate;
-	profile.codec = GetCodecRemotePS5();
-	return profile;
+	return makeVideoProfile(GetResolutionRemotePS5(), GetFPSRemotePS5(), GetBitrateRemotePS5(), GetCodecRemotePS5());
 }
 
 static const QMap<DisconnectAction, QString> disconnect_action_values = {
@@ -1147,8 +1120,7 @@ static const DisconnectAction disconnect_action_default = DisconnectAction::Ask;
 
 DisconnectAction Settings::GetDisconnectAction()
 {
-	auto v = settings.value("settings/disconnect_action", disconnect_action_values[disconnect_action_default]).toString();
-	return disconnect_action_values.key(v, disconnect_action_default);
+	return rdEnum(settings, "settings/disconnect_action", disconnect_action_values, disconnect_action_default);
 }
 
 void Settings::SetDisconnectAction(DisconnectAction action)
@@ -1165,8 +1137,7 @@ static const SuspendAction suspend_action_default = SuspendAction::Nothing;
 
 SuspendAction Settings::GetSuspendAction()
 {
-	auto v = settings.value("settings/suspend_action", suspend_action_values[suspend_action_default]).toString();
-	return suspend_action_values.key(v, suspend_action_default);
+	return rdEnum(settings, "settings/suspend_action", suspend_action_values, suspend_action_default);
 }
 
 void Settings::SetSuspendAction(SuspendAction action)
@@ -1176,7 +1147,7 @@ void Settings::SetSuspendAction(SuspendAction action)
 
 int Settings::GetDisplayTargetContrast() const
 {
-	return settings.value("settings/display_target_contrast", 0).toInt();
+	return rd<int>(settings, "settings/display_target_contrast", 0);
 }
 
 void Settings::SetDisplayTargetContrast(int contrast)
@@ -1186,7 +1157,7 @@ void Settings::SetDisplayTargetContrast(int contrast)
 
 int Settings::GetDisplayTargetPeak() const
 {
-	return settings.value("settings/display_target_peak", 0).toInt();
+	return rd<int>(settings, "settings/display_target_peak", 0);
 }
 
 void Settings::SetDisplayTargetPeak(int peak)
@@ -1196,7 +1167,7 @@ void Settings::SetDisplayTargetPeak(int peak)
 
 int Settings::GetDisplayTargetTrc() const
 {
-	return settings.value("settings/display_target_trc", 0).toInt();
+	return rd<int>(settings, "settings/display_target_trc", 0);
 }
 
 void Settings::SetDisplayTargetTrc(int trc)
@@ -1206,7 +1177,7 @@ void Settings::SetDisplayTargetTrc(int trc)
 
 int Settings::GetDisplayTargetPrim() const
 {
-	return settings.value("settings/display_target_prim", 0).toInt();
+	return rd<int>(settings, "settings/display_target_prim", 0);
 }
 
 void Settings::SetDisplayTargetPrim(int prim)
@@ -1215,29 +1186,11 @@ void Settings::SetDisplayTargetPrim(int prim)
 }
 
 
-static const QMap<PlaceboUpscaler, QString> placebo_upscaler_values = {
-	{ PlaceboUpscaler::None, "none" },
-	{ PlaceboUpscaler::Nearest, "nearest" },
-	{ PlaceboUpscaler::Bilinear, "bilinear" },
-	{ PlaceboUpscaler::Oversample, "oversample" },
-	{ PlaceboUpscaler::Bicubic, "bicubic" },
-	{ PlaceboUpscaler::Gaussian, "gaussian" },
-	{ PlaceboUpscaler::CatmullRom, "catmull_rom" },
-	{ PlaceboUpscaler::Lanczos, "lanczos" },
-	{ PlaceboUpscaler::EwaLanczos, "ewa_lanczos" },
-	{ PlaceboUpscaler::EwaLanczosSharp, "ewa_lanczossharp" },
-	{ PlaceboUpscaler::EwaLanczos4Sharpest, "ewa_lanczos4sharpest" },
-	{ PlaceboUpscaler::FSR, "fsr" },
-	{ PlaceboUpscaler::FSRCNNX8, "fsrcnnx_x2_8_0_4_1" },
-	{ PlaceboUpscaler::FSRCNNX16, "fsrcnnx_x2_16_0_4_1" },
-};
 
-static const PlaceboUpscaler placebo_upscaler_default = PlaceboUpscaler::EwaLanczosSharp;
 
 PlaceboUpscaler Settings::GetPlaceboUpscaler() const
 {
-	auto v = placebo_settings.value("placebo_settings/upscaler", placebo_upscaler_values[placebo_upscaler_default]).toString();
-	return placebo_upscaler_values.key(v, placebo_upscaler_default);
+	return rdEnum(placebo_settings, "placebo_settings/upscaler", placebo_upscaler_values, placebo_upscaler_default);
 }
 
 void Settings::SetPlaceboUpscaler(PlaceboUpscaler upscaler)
@@ -1249,8 +1202,7 @@ static const PlaceboUpscaler placebo_plane_upscaler_default = PlaceboUpscaler::N
 
 PlaceboUpscaler Settings::GetPlaceboPlaneUpscaler() const
 {
-	auto v = placebo_settings.value("placebo_settings/plane_upscaler", placebo_upscaler_values[placebo_plane_upscaler_default]).toString();
-	return placebo_upscaler_values.key(v, placebo_plane_upscaler_default);
+	return rdEnum(placebo_settings, "placebo_settings/plane_upscaler", placebo_upscaler_values, placebo_plane_upscaler_default);
 }
 
 void Settings::SetPlaceboPlaneUpscaler(PlaceboUpscaler upscaler)
@@ -1274,8 +1226,7 @@ static const PlaceboDownscaler placebo_downscaler_default = PlaceboDownscaler::H
 
 PlaceboDownscaler Settings::GetPlaceboDownscaler() const
 {
-	auto v = placebo_settings.value("placebo_settings/downscaler", placebo_downscaler_values[placebo_downscaler_default]).toString();
-	return placebo_downscaler_values.key(v, placebo_downscaler_default);
+	return rdEnum(placebo_settings, "placebo_settings/downscaler", placebo_downscaler_values, placebo_downscaler_default);
 }
 
 void Settings::SetPlaceboDownscaler(PlaceboDownscaler downscaler)
@@ -1287,8 +1238,7 @@ static const PlaceboDownscaler placebo_plane_downscaler_default = PlaceboDownsca
 
 PlaceboDownscaler Settings::GetPlaceboPlaneDownscaler() const
 {
-	auto v = placebo_settings.value("placebo_settings/plane_downscaler", placebo_downscaler_values[placebo_plane_downscaler_default]).toString();
-	return placebo_downscaler_values.key(v, placebo_plane_downscaler_default);
+	return rdEnum(placebo_settings, "placebo_settings/plane_downscaler", placebo_downscaler_values, placebo_plane_downscaler_default);
 }
 
 void Settings::SetPlaceboPlaneDownscaler(PlaceboDownscaler downscaler)
@@ -1299,7 +1249,7 @@ void Settings::SetPlaceboPlaneDownscaler(PlaceboDownscaler downscaler)
 PlaceboFrameMixer Settings::GetPlaceboFrameMixer() const
 {
 	auto v = settings.value(frame_mixer_key, placebo_frame_mixer_values[placebo_frame_mixer_default]).toString().toLower();
-	return placebo_frame_mixer_lookup.value(v, placebo_frame_mixer_default);
+	return placebo_frame_mixer_values.key(v, placebo_frame_mixer_default);
 }
 
 void Settings::SetPlaceboFrameMixer(PlaceboFrameMixer frame_mixer)
@@ -1309,19 +1259,17 @@ void Settings::SetPlaceboFrameMixer(PlaceboFrameMixer frame_mixer)
 
 bool Settings::GetPlaceboDeinterlaceEnabled() const
 {
-	QString value = placebo_settings.value("placebo_settings/deinterlace", "no").toString().toLower();
-	return value == "yes";
+	return rdYesNo(placebo_settings, "placebo_settings/deinterlace", false, true);
 }
 
 void Settings::SetPlaceboDeinterlaceEnabled(bool enabled)
 {
-	placebo_settings.setValue("placebo_settings/deinterlace", enabled ? "yes" : "no");
+	wrYesNo(placebo_settings, "placebo_settings/deinterlace", enabled);
 }
 
 PlaceboDeinterlacePreset Settings::GetPlaceboDeinterlacePreset() const
 {
-	auto v = placebo_settings.value("placebo_settings/deinterlace_preset", placebo_deinterlace_preset_values[placebo_deinterlace_preset_default]).toString();
-	return placebo_deinterlace_preset_lookup.value(v, placebo_deinterlace_preset_default);
+	return rdEnum(placebo_settings, "placebo_settings/deinterlace_preset", placebo_deinterlace_preset_values, placebo_deinterlace_preset_default);
 }
 
 void Settings::SetPlaceboDeinterlacePreset(PlaceboDeinterlacePreset preset)
@@ -1331,8 +1279,7 @@ void Settings::SetPlaceboDeinterlacePreset(PlaceboDeinterlacePreset preset)
 
 PlaceboDeinterlaceAlgorithm Settings::GetPlaceboDeinterlaceAlgorithm() const
 {
-	auto v = placebo_settings.value("placebo_settings/deinterlace_algo", placebo_deinterlace_algo_values[placebo_deinterlace_algo_default]).toString();
-	return placebo_deinterlace_algo_lookup.value(v, placebo_deinterlace_algo_default);
+	return rdEnum(placebo_settings, "placebo_settings/deinterlace_algo", placebo_deinterlace_algo_values, placebo_deinterlace_algo_default);
 }
 
 void Settings::SetPlaceboDeinterlaceAlgorithm(PlaceboDeinterlaceAlgorithm algorithm)
@@ -1342,49 +1289,32 @@ void Settings::SetPlaceboDeinterlaceAlgorithm(PlaceboDeinterlaceAlgorithm algori
 
 bool Settings::GetPlaceboDeinterlaceSkipSpatial() const
 {
-	QString value = placebo_settings.value("placebo_settings/deinterlace_skip_spatial", "no").toString().toLower();
-	return value == "yes";
+	return rdYesNo(placebo_settings, "placebo_settings/deinterlace_skip_spatial", false, true);
 }
 
 void Settings::SetPlaceboDeinterlaceSkipSpatial(bool skip)
 {
-	placebo_settings.setValue("placebo_settings/deinterlace_skip_spatial", skip ? "yes" : "no");
-}
-
-QString Settings::GetPlaceboDeinterlacePresetValue() const
-{
-	return placebo_settings.value("placebo_settings/deinterlace_preset", placebo_deinterlace_preset_values[placebo_deinterlace_preset_default]).toString();
-}
-
-QString Settings::GetPlaceboDeinterlaceAlgorithmValue() const
-{
-	return placebo_settings.value("placebo_settings/deinterlace_algo", placebo_deinterlace_algo_values[placebo_deinterlace_algo_default]).toString();
+	wrYesNo(placebo_settings, "placebo_settings/deinterlace_skip_spatial", skip);
 }
 
 float Settings::GetPlaceboAntiringingStrength() const
 {
-	return placebo_settings.value("placebo_settings/antiringing_strength", 0.0).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/antiringing_strength", 0.0);
 }
 
 void Settings::SetPlaceboAntiringingStrength(float strength)
 {
-	placebo_settings.setValue("placebo_settings/antiringing_strength", QString("%1").arg(strength, 0, 'f', 2));
+	wrFloat(placebo_settings, "placebo_settings/antiringing_strength", strength, 2);
 }
 
 bool Settings::GetPlaceboDebandEnabled() const
 {
-	QString value = placebo_settings.value("placebo_settings/deband", "yes").toString();
-	bool enabled;
-	if(value == "yes")
-		enabled = true;
-	else
-		enabled = false;
-	return enabled;
+	return rdYesNo(placebo_settings, "placebo_settings/deband", true, false);
 }
 
 void Settings::SetPlaceboDebandEnabled(bool enabled)
 {
-	placebo_settings.setValue("placebo_settings/deband", enabled ? "yes" : "no");
+	wrYesNo(placebo_settings, "placebo_settings/deband", enabled);
 }
 
 static const QMap<PlaceboDebandPreset, QString> placebo_deband_preset_values = {
@@ -1396,8 +1326,7 @@ static const PlaceboDebandPreset placebo_deband_preset_default = PlaceboDebandPr
 
 PlaceboDebandPreset Settings::GetPlaceboDebandPreset() const
 {
-	auto v = placebo_settings.value("placebo_settings/deband_preset", placebo_deband_preset_values[placebo_deband_preset_default]).toString();
-	return placebo_deband_preset_values.key(v, placebo_deband_preset_default);
+	return rdEnum(placebo_settings, "placebo_settings/deband_preset", placebo_deband_preset_values, placebo_deband_preset_default);
 }
 
 void Settings::SetPlaceboDebandPreset(PlaceboDebandPreset preset)
@@ -1410,7 +1339,7 @@ void Settings::SetPlaceboDebandPreset(PlaceboDebandPreset preset)
 
 int Settings::GetPlaceboDebandIterations() const
 {
-	return placebo_settings.value("placebo_settings/deband_iterations", 1).toInt();
+	return rd<int>(placebo_settings, "placebo_settings/deband_iterations", 1);
 }
 
 void Settings::SetPlaceboDebandIterations(int iterations)
@@ -1420,7 +1349,7 @@ void Settings::SetPlaceboDebandIterations(int iterations)
 
 float Settings::GetPlaceboDebandThreshold() const
 {
-	return placebo_settings.value("placebo_settings/deband_threshold", 3.0).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/deband_threshold", 3.0);
 }
 
 void Settings::SetPlaceboDebandThreshold(float threshold)
@@ -1430,41 +1359,32 @@ void Settings::SetPlaceboDebandThreshold(float threshold)
 
 float Settings::GetPlaceboDebandRadius() const
 {
-	return placebo_settings.value("placebo_settings/deband_radius", 16.0).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/deband_radius", 16.0);
 }
 
 void Settings::SetPlaceboDebandRadius(float radius)
 {
-	placebo_settings.setValue("placebo_settings/deband_radius", QString("%1").arg(radius, 0, 'f', 1));
+	wrFloat(placebo_settings, "placebo_settings/deband_radius", radius, 1);
 }
 
 float Settings::GetPlaceboDebandGrain() const
 {
-	return placebo_settings.value("placebo_settings/deband_grain", 4.0).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/deband_grain", 4.0);
 }
 
 void Settings::SetPlaceboDebandGrain(float grain)
 {
-	placebo_settings.setValue("placebo_settings/deband_grain", QString("%1").arg(grain, 0, 'f', 1));
+	wrFloat(placebo_settings, "placebo_settings/deband_grain", grain, 1);
 }
 
 bool Settings::GetPlaceboSigmoidEnabled() const
 {
-	QString value = placebo_settings.value("placebo_settings/sigmoid", "yes").toString();
-	bool enabled;
-	if(value == "yes")
-		enabled = true;
-	else
-		enabled = false;
-	return enabled;
+	return rdYesNo(placebo_settings, "placebo_settings/sigmoid", true, false);
 }
 
 void Settings::SetPlaceboSigmoidEnabled(bool enabled)
 {
-	if(enabled)
-		placebo_settings.setValue("placebo_settings/sigmoid", "yes");
-	else
-		placebo_settings.setValue("placebo_settings/sigmoid", "no");
+	wrYesNo(placebo_settings, "placebo_settings/sigmoid", enabled);
 }
 
 static const QMap<PlaceboSigmoidPreset, QString> placebo_sigmoid_preset_values = {
@@ -1476,8 +1396,7 @@ static const PlaceboSigmoidPreset placebo_sigmoid_preset_default = PlaceboSigmoi
 
 PlaceboSigmoidPreset Settings::GetPlaceboSigmoidPreset() const
 {
-	auto v = placebo_settings.value("placebo_settings/sigmoid_preset", placebo_sigmoid_preset_values[placebo_sigmoid_preset_default]).toString();
-	return placebo_sigmoid_preset_values.key(v, placebo_sigmoid_preset_default);
+	return rdEnum(placebo_settings, "placebo_settings/sigmoid_preset", placebo_sigmoid_preset_values, placebo_sigmoid_preset_default);
 }
 
 void Settings::SetPlaceboSigmoidPreset(PlaceboSigmoidPreset preset)
@@ -1490,41 +1409,32 @@ void Settings::SetPlaceboSigmoidPreset(PlaceboSigmoidPreset preset)
 
 float Settings::GetPlaceboSigmoidCenter() const
 {
-	return placebo_settings.value("placebo_settings/sigmoid_center", 0.75).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/sigmoid_center", 0.75);
 }
 
 void Settings::SetPlaceboSigmoidCenter(float center)
 {
-	placebo_settings.setValue("placebo_settings/sigmoid_center", QString("%1").arg(center, 0, 'f', 2));
+	wrFloat(placebo_settings, "placebo_settings/sigmoid_center", center, 2);
 }
 
 float Settings::GetPlaceboSigmoidSlope() const
 {
-	return placebo_settings.value("placebo_settings/sigmoid_slope", 6.5).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/sigmoid_slope", 6.5);
 }
 
 void Settings::SetPlaceboSigmoidSlope(float slope)
 {
-	placebo_settings.setValue("placebo_settings/sigmoid_slope", QString("%1").arg(slope, 0, 'f', 1));
+	wrFloat(placebo_settings, "placebo_settings/sigmoid_slope", slope, 1);
 }
 
 bool Settings::GetPlaceboColorAdjustmentEnabled() const
 {
-	QString value = placebo_settings.value("placebo_settings/color_adjustment", "yes").toString();
-	bool enabled;
-	if(value == "yes")
-		enabled = true;
-	else
-		enabled = false;
-	return enabled;
+	return rdYesNo(placebo_settings, "placebo_settings/color_adjustment", true, false);
 }
 
 void Settings::SetPlaceboColorAdjustmentEnabled(bool enabled)
 {
-	if(enabled)
-		placebo_settings.setValue("placebo_settings/color_adjustment", "yes");
-	else
-		placebo_settings.setValue("placebo_settings/color_adjustment", "no");
+	wrYesNo(placebo_settings, "placebo_settings/color_adjustment", enabled);
 }
 
 static const QMap<PlaceboColorAdjustmentPreset, QString> placebo_color_adjustment_preset_values = {
@@ -1536,8 +1446,7 @@ static const PlaceboColorAdjustmentPreset placebo_color_adjustment_preset_defaul
 
 PlaceboColorAdjustmentPreset Settings::GetPlaceboColorAdjustmentPreset() const
 {
-	auto v = placebo_settings.value("placebo_settings/color_adjustment_preset", placebo_color_adjustment_preset_values[placebo_color_adjustment_preset_default]).toString();
-	return placebo_color_adjustment_preset_values.key(v, placebo_color_adjustment_preset_default);
+	return rdEnum(placebo_settings, "placebo_settings/color_adjustment_preset", placebo_color_adjustment_preset_values, placebo_color_adjustment_preset_default);
 }
 
 void Settings::SetPlaceboColorAdjustmentPreset(PlaceboColorAdjustmentPreset preset)
@@ -1550,81 +1459,72 @@ void Settings::SetPlaceboColorAdjustmentPreset(PlaceboColorAdjustmentPreset pres
 
 float Settings::GetPlaceboColorAdjustmentBrightness() const
 {
-	return placebo_settings.value("placebo_settings/brightness", 0.0).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/brightness", 0.0);
 }
 
 void Settings::SetPlaceboColorAdjustmentBrightness(float brightness)
 {
-	placebo_settings.setValue("placebo_settings/brightness", QString("%1").arg(brightness, 0, 'f', 2));
+	wrFloat(placebo_settings, "placebo_settings/brightness", brightness, 2);
 }
 
 float Settings::GetPlaceboColorAdjustmentContrast() const
 {
-	return placebo_settings.value("placebo_settings/contrast", 1.0).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/contrast", 1.0);
 }
 
 void Settings::SetPlaceboColorAdjustmentContrast(float contrast)
 {
-	placebo_settings.setValue("placebo_settings/contrast", QString("%1").arg(contrast, 0, 'f', 1));
+	wrFloat(placebo_settings, "placebo_settings/contrast", contrast, 1);
 }
 
 float Settings::GetPlaceboColorAdjustmentSaturation() const
 {
-	return placebo_settings.value("placebo_settings/saturation", 1.0).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/saturation", 1.0);
 }
 
 void Settings::SetPlaceboColorAdjustmentSaturation(float saturation)
 {
-	placebo_settings.setValue("placebo_settings/saturation", QString("%1").arg(saturation, 0, 'f', 2));
+	wrFloat(placebo_settings, "placebo_settings/saturation", saturation, 2);
 }
 
 float Settings::GetPlaceboColorAdjustmentHue() const
 {
-	return placebo_settings.value("placebo_settings/hue", 0.0).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/hue", 0.0);
 }
 
 void Settings::SetPlaceboColorAdjustmentHue(float hue)
 {
-	placebo_settings.setValue("placebo_settings/hue", QString("%1").arg(hue, 0, 'f', 2));
+	wrFloat(placebo_settings, "placebo_settings/hue", hue, 2);
 }
 
 float Settings::GetPlaceboColorAdjustmentGamma() const
 {
-	return placebo_settings.value("placebo_settings/gamma", 1.0).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/gamma", 1.0);
 }
 
 void Settings::SetPlaceboColorAdjustmentGamma(float gamma)
 {
-	placebo_settings.setValue("placebo_settings/gamma", QString("%1").arg(gamma, 0, 'f', 1));
+	wrFloat(placebo_settings, "placebo_settings/gamma", gamma, 1);
 }
 
 float Settings::GetPlaceboColorAdjustmentTemperature() const
 {
-	return placebo_settings.value("placebo_settings/temperature", 0.0).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/temperature", 0.0);
 }
 
 void Settings::SetPlaceboColorAdjustmentTemperature(float temperature)
 {
-	placebo_settings.setValue("placebo_settings/temperature", QString("%1").arg(temperature, 0, 'f', 3));
+	wrFloat(placebo_settings, "placebo_settings/temperature", temperature, 3);
 }
 
 bool Settings::GetPlaceboPeakDetectionEnabled() const
 {
-	QString value = placebo_settings.value("placebo_settings/peak_detect", "yes").toString();
-	bool enabled;
-	if(value == "yes")
-		enabled = true;
-	else
-		enabled = false;
-	return enabled;
+	return rdYesNo(placebo_settings, "placebo_settings/peak_detect", true, false);
 }
 
 void Settings::SetPlaceboPeakDetectionEnabled(bool enabled)
 {
-	if(enabled)
-		placebo_settings.setValue("placebo_settings/peak_detect", "yes");
-	else
-		placebo_settings.setValue("placebo_settings/peak_detect", "no");
+	wrYesNo(placebo_settings, "placebo_settings/peak_detect", enabled);
 }
 
 static const QMap<PlaceboPeakDetectionPreset, QString> placebo_peak_detection_preset_values = {
@@ -1637,8 +1537,7 @@ static const PlaceboPeakDetectionPreset placebo_peak_detection_preset_default = 
 
 PlaceboPeakDetectionPreset Settings::GetPlaceboPeakDetectionPreset() const
 {
-	auto v = placebo_settings.value("placebo_settings/peak_detect_preset", placebo_peak_detection_preset_values[placebo_peak_detection_preset_default]).toString();
-	return placebo_peak_detection_preset_values.key(v, placebo_peak_detection_preset_default);
+	return rdEnum(placebo_settings, "placebo_settings/peak_detect_preset", placebo_peak_detection_preset_values, placebo_peak_detection_preset_default);
 }
 
 void Settings::SetPlaceboPeakDetectionPreset(PlaceboPeakDetectionPreset preset)
@@ -1651,90 +1550,72 @@ void Settings::SetPlaceboPeakDetectionPreset(PlaceboPeakDetectionPreset preset)
 
 float Settings::GetPlaceboPeakDetectionPeakSmoothingPeriod() const
 {
-	return placebo_settings.value("placebo_settings/peak_smoothing_period", 20.0).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/peak_smoothing_period", 20.0);
 }
 
 void Settings::SetPlaceboPeakDetectionPeakSmoothingPeriod(float period)
 {
-	placebo_settings.setValue("placebo_settings/peak_smoothing_period", QString("%1").arg(period, 0, 'f', 1));
+	wrFloat(placebo_settings, "placebo_settings/peak_smoothing_period", period, 1);
 }
 
 float Settings::GetPlaceboPeakDetectionSceneThresholdLow() const
 {
-	return placebo_settings.value("placebo_settings/scene_threshold_low", 1.0).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/scene_threshold_low", 1.0);
 }
 
 void Settings::SetPlaceboPeakDetectionSceneThresholdLow(float threshold_low)
 {
-	placebo_settings.setValue("placebo_settings/scene_threshold_low", QString("%1").arg(threshold_low, 0, 'f', 1));
+	wrFloat(placebo_settings, "placebo_settings/scene_threshold_low", threshold_low, 1);
 }
 
 float Settings::GetPlaceboPeakDetectionSceneThresholdHigh() const
 {
-	return placebo_settings.value("placebo_settings/scene_threshold_high", 3.0).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/scene_threshold_high", 3.0);
 }
 
 void Settings::SetPlaceboPeakDetectionSceneThresholdHigh(float threshold_high)
 {
-	placebo_settings.setValue("placebo_settings/scene_threshold_high", QString("%1").arg(threshold_high, 0, 'f', 1));
+	wrFloat(placebo_settings, "placebo_settings/scene_threshold_high", threshold_high, 1);
 }
 
 float Settings::GetPlaceboPeakDetectionPeakPercentile() const
 {
-	return placebo_settings.value("placebo_settings/peak_percentile", 100.0).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/peak_percentile", static_cast<float>(placebo_peak_percentile_default));
 }
 
 void Settings::SetPlaceboPeakDetectionPeakPercentile(float peak)
 {
-	placebo_settings.setValue("placebo_settings/peak_percentile", QString("%1").arg(peak, 0, 'f', 3));
+	wrFloat(placebo_settings, "placebo_settings/peak_percentile", peak, 3);
 }
 
 float Settings::GetPlaceboPeakDetectionBlackCutoff() const
 {
-	return placebo_settings.value("placebo_settings/black_cutoff", 1.0).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/black_cutoff", 1.0);
 }
 
 void Settings::SetPlaceboPeakDetectionBlackCutoff(float cutoff)
 {
-	placebo_settings.setValue("placebo_settings/black_cutoff", QString("%1").arg(cutoff, 0, 'f', 1));
+	wrFloat(placebo_settings, "placebo_settings/black_cutoff", cutoff, 1);
 }
 
 bool Settings::GetPlaceboPeakDetectionAllowDelayedPeak() const
 {
-	bool allowed;
-	QString value = placebo_settings.value("placebo_settings/allow_delayed_peak", "no").toString();
-	if(value == "yes")
-		allowed = true;
-	else
-		allowed = false;
-	return allowed;
+	return rdYesNo(placebo_settings, "placebo_settings/allow_delayed_peak", false, false);
 }
 
 void Settings::SetPlaceboPeakDetectionAllowDelayedPeak(bool allowed)
 {
-	if(allowed)
-		placebo_settings.setValue("placebo_settings/allow_delayed_peak", "yes");
-	else
-		placebo_settings.setValue("placebo_settings/allow_delayed_peak", "no");
+	wrYesNo(placebo_settings, "placebo_settings/allow_delayed_peak", allowed);
 }
 
 bool Settings::GetPlaceboColorMappingEnabled() const
 {
-	bool enabled;
-	QString value = placebo_settings.value("placebo_settings/color_map", "yes").toString();
-	if(value == "yes")
-		enabled = true;
-	else
-		enabled = false;
-	return enabled;
+	return rdYesNo(placebo_settings, "placebo_settings/color_map", true, false);
 }
 
 void Settings::SetPlaceboColorMappingEnabled(bool enabled)
 {
-	if(enabled)
-		placebo_settings.setValue("placebo_settings/color_map", "yes");
-	else
-		placebo_settings.setValue("placebo_settings/color_map", "no");
+	wrYesNo(placebo_settings, "placebo_settings/color_map", enabled);
 }
 
 static const QMap<PlaceboColorMappingPreset, QString> placebo_color_mapping_preset_values = {
@@ -1747,8 +1628,7 @@ static const PlaceboColorMappingPreset placebo_color_mapping_default = PlaceboCo
 
 PlaceboColorMappingPreset Settings::GetPlaceboColorMappingPreset() const
 {
-	auto v = placebo_settings.value("placebo_settings/color_map_preset", placebo_color_mapping_preset_values[placebo_color_mapping_default]).toString();
-	return placebo_color_mapping_preset_values.key(v, placebo_color_mapping_default);
+	return rdEnum(placebo_settings, "placebo_settings/color_map_preset", placebo_color_mapping_preset_values, placebo_color_mapping_default);
 }
 
 void Settings::SetPlaceboColorMappingPreset(PlaceboColorMappingPreset preset)
@@ -1776,8 +1656,7 @@ static const PlaceboGamutMappingFunction placebo_gamut_mapping_function_default 
 
 PlaceboGamutMappingFunction Settings::GetPlaceboGamutMappingFunction() const
 {
-	auto v = placebo_settings.value("placebo_settings/gamut_mapping", placebo_gamut_mapping_function_values[placebo_gamut_mapping_function_default]).toString();
-	return placebo_gamut_mapping_function_values.key(v, placebo_gamut_mapping_function_default);
+	return rdEnum(placebo_settings, "placebo_settings/gamut_mapping", placebo_gamut_mapping_function_values, placebo_gamut_mapping_function_default);
 }
 
 void Settings::SetPlaceboGamutMappingFunction(PlaceboGamutMappingFunction function)
@@ -1787,57 +1666,57 @@ void Settings::SetPlaceboGamutMappingFunction(PlaceboGamutMappingFunction functi
 
 float Settings::GetPlaceboGamutMappingPerceptualDeadzone() const
 {
-	return placebo_settings.value("placebo_settings/perceptual_deadzone", 0.30).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/perceptual_deadzone", 0.30);
 }
 
 void Settings::SetPlaceboGamutMappingPerceptualDeadzone(float deadzone)
 {
-	placebo_settings.setValue("placebo_settings/perceptual_deadzone", QString("%1").arg(deadzone, 0, 'f', 2));
+	wrFloat(placebo_settings, "placebo_settings/perceptual_deadzone", deadzone, 2);
 }
 
 float Settings::GetPlaceboGamutMappingPerceptualStrength() const
 {
-	return placebo_settings.value("placebo_settings/perceptual_strength", 0.80).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/perceptual_strength", 0.80);
 }
 
 void Settings::SetPlaceboGamutMappingPerceptualStrength(float strength)
 {
-	placebo_settings.setValue("placebo_settings/perceptual_strength", QString("%1").arg(strength, 0, 'f', 2));
+	wrFloat(placebo_settings, "placebo_settings/perceptual_strength", strength, 2);
 }
 
 float Settings::GetPlaceboGamutMappingColorimetricGamma() const
 {
-	return placebo_settings.value("placebo_settings/colorimetric_gamma", 1.80).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/colorimetric_gamma", 1.80);
 }
 
 void Settings::SetPlaceboGamutMappingColorimetricGamma(float gamma)
 {
-	placebo_settings.setValue("placebo_settings/colorimetric_gamma", QString("%1").arg(gamma, 0, 'f', 2));
+	wrFloat(placebo_settings, "placebo_settings/colorimetric_gamma", gamma, 2);
 }
 
 float Settings::GetPlaceboGamutMappingSoftClipKnee() const
 {
-	return placebo_settings.value("placebo_settings/softclip_knee", 0.70).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/softclip_knee", 0.70);
 }
 
 void Settings::SetPlaceboGamutMappingSoftClipKnee(float knee)
 {
-	placebo_settings.setValue("placebo_settings/softclip_knee", QString("%1").arg(knee, 0, 'f', 2));
+	wrFloat(placebo_settings, "placebo_settings/softclip_knee", knee, 2);
 }
 
 float Settings::GetPlaceboGamutMappingSoftClipDesat() const
 {
-	return placebo_settings.value("placebo_settings/softclip_desat", 0.35).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/softclip_desat", 0.35);
 }
 
 void Settings::SetPlaceboGamutMappingSoftClipDesat(float strength)
 {
-	placebo_settings.setValue("placebo_settings/softclip_desat", QString("%1").arg(strength, 0, 'f', 2));
+	wrFloat(placebo_settings, "placebo_settings/softclip_desat", strength, 2);
 }
 
 int Settings::GetPlaceboGamutMappingLut3dSizeI() const
 {
-	return placebo_settings.value("placebo_settings/lut3d_size_I", 48).toInt();
+	return rd<int>(placebo_settings, "placebo_settings/lut3d_size_I", 48);
 }
 
 void Settings::SetPlaceboGamutMappingLut3dSizeI(int size)
@@ -1847,7 +1726,7 @@ void Settings::SetPlaceboGamutMappingLut3dSizeI(int size)
 
 int Settings::GetPlaceboGamutMappingLut3dSizeC() const
 {
-	return placebo_settings.value("placebo_settings/lut3d_size_C", 32).toInt();
+	return rd<int>(placebo_settings, "placebo_settings/lut3d_size_C", 32);
 }
 
 void Settings::SetPlaceboGamutMappingLut3dSizeC(int size)
@@ -1857,7 +1736,7 @@ void Settings::SetPlaceboGamutMappingLut3dSizeC(int size)
 
 int Settings::GetPlaceboGamutMappingLut3dSizeH() const
 {
-	return placebo_settings.value("placebo_settings/lut3d_size_h", 256).toInt();
+	return rd<int>(placebo_settings, "placebo_settings/lut3d_size_h", 256);
 }
 
 void Settings::SetPlaceboGamutMappingLut3dSizeH(int size)
@@ -1867,40 +1746,22 @@ void Settings::SetPlaceboGamutMappingLut3dSizeH(int size)
 
 bool Settings::GetPlaceboGamutMappingLut3dTricubicEnabled() const
 {
-	QString value = placebo_settings.value("placebo_settings/lut3d_tricubic", "no").toString();
-	bool enabled;
-	if(value == "yes")
-		enabled = true;
-	else
-		enabled = false;
-	return enabled;
+	return rdYesNo(placebo_settings, "placebo_settings/lut3d_tricubic", false, false);
 }
 
 void Settings::SetPlaceboGamutMappingLut3dTricubicEnabled(bool enabled)
 {
-	if(enabled)
-		placebo_settings.setValue("placebo_settings/lut3d_tricubic", "yes");
-	else
-		placebo_settings.setValue("placebo_settings/lut3d_tricubic", "no");
+	wrYesNo(placebo_settings, "placebo_settings/lut3d_tricubic", enabled);
 }
 
 bool Settings::GetPlaceboGamutMappingGamutExpansionEnabled() const
 {
-	QString value = placebo_settings.value("placebo_settings/gamut_expansion", "no").toString();
-	bool enabled;
-	if(value == "yes")
-		enabled = true;
-	else
-		enabled = false;
-	return enabled;
+	return rdYesNo(placebo_settings, "placebo_settings/gamut_expansion", false, false);
 }
 
 void Settings::SetPlaceboGamutMappingGamutExpansionEnabled(bool enabled)
 {
-	if(enabled)
-		placebo_settings.setValue("placebo_settings/gamut_expansion", "yes");
-	else
-		placebo_settings.setValue("placebo_settings/gamut_expansion", "no");
+	wrYesNo(placebo_settings, "placebo_settings/gamut_expansion", enabled);
 }
 
 static const QMap<PlaceboToneMappingFunction, QString> placebo_tone_mapping_function_values = {
@@ -1922,8 +1783,7 @@ static const PlaceboToneMappingFunction placebo_tone_mapping_function_default = 
 
 PlaceboToneMappingFunction Settings::GetPlaceboToneMappingFunction() const
 {
-	auto v = placebo_settings.value("placebo_settings/tone_mapping", placebo_tone_mapping_function_values[placebo_tone_mapping_function_default]).toString();
-	return placebo_tone_mapping_function_values.key(v, placebo_tone_mapping_function_default);
+	return rdEnum(placebo_settings, "placebo_settings/tone_mapping", placebo_tone_mapping_function_values, placebo_tone_mapping_function_default);
 }
 
 void Settings::SetPlaceboToneMappingFunction(PlaceboToneMappingFunction function)
@@ -1933,131 +1793,122 @@ void Settings::SetPlaceboToneMappingFunction(PlaceboToneMappingFunction function
 
 float Settings::GetPlaceboToneMappingKneeAdaptation() const
 {
-	return placebo_settings.value("placebo_settings/knee_adaptation", 0.4).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/knee_adaptation", 0.4);
 }
 
 void Settings::SetPlaceboToneMappingKneeAdaptation(float knee)
 {
-	placebo_settings.setValue("placebo_settings/knee_adaptation", QString("%1").arg(knee, 0, 'f', 2));
+	wrFloat(placebo_settings, "placebo_settings/knee_adaptation", knee, 2);
 }
 
 float Settings::GetPlaceboToneMappingKneeMinimum() const
 {
-	return placebo_settings.value("placebo_settings/knee_minimum", 0.1).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/knee_minimum", 0.1);
 }
 
 void Settings::SetPlaceboToneMappingKneeMinimum(float knee)
 {
-	placebo_settings.setValue("placebo_settings/knee_minimum", QString("%1").arg(knee, 0, 'f', 2));
+	wrFloat(placebo_settings, "placebo_settings/knee_minimum", knee, 2);
 }
 
 float Settings::GetPlaceboToneMappingKneeMaximum() const
 {
-	return placebo_settings.value("placebo_settings/knee_maximum", 0.8).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/knee_maximum", 0.8);
 }
 
 void Settings::SetPlaceboToneMappingKneeMaximum(float knee)
 {
-	placebo_settings.setValue("placebo_settings/knee_maximum", QString("%1").arg(knee, 0, 'f', 2));
+	wrFloat(placebo_settings, "placebo_settings/knee_maximum", knee, 2);
 }
 
 float Settings::GetPlaceboToneMappingKneeDefault() const
 {
-	return placebo_settings.value("placebo_settings/knee_default", 0.4).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/knee_default", 0.4);
 }
 
 void Settings::SetPlaceboToneMappingKneeDefault(float knee)
 {
-	placebo_settings.setValue("placebo_settings/knee_default", QString("%1").arg(knee, 0, 'f', 2));
+	wrFloat(placebo_settings, "placebo_settings/knee_default", knee, 2);
 }
 
 float Settings::GetPlaceboToneMappingKneeOffset() const
 {
-	return placebo_settings.value("placebo_settings/knee_offset", 1.0).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/knee_offset", 1.0);
 }
 
 void Settings::SetPlaceboToneMappingKneeOffset(float knee)
 {
-	placebo_settings.setValue("placebo_settings/knee_offset", QString("%1").arg(knee, 0, 'f', 2));
+	wrFloat(placebo_settings, "placebo_settings/knee_offset", knee, 2);
 }
 
 float Settings::GetPlaceboToneMappingSlopeTuning() const
 {
-	return placebo_settings.value("placebo_settings/slope_tuning", 1.5).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/slope_tuning", 1.5);
 }
 
 void Settings::SetPlaceboToneMappingSlopeTuning(float slope)
 {
-	placebo_settings.setValue("placebo_settings/slope_tuning", QString("%1").arg(slope, 0, 'f', 1));
+	wrFloat(placebo_settings, "placebo_settings/slope_tuning", slope, 1);
 }
 
 float Settings::GetPlaceboToneMappingSlopeOffset() const
 {
-	return placebo_settings.value("placebo_settings/slope_offset", 0.2).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/slope_offset", 0.2);
 }
 
 void Settings::SetPlaceboToneMappingSlopeOffset(float offset)
 {
-	placebo_settings.setValue("placebo_settings/slope_offset", QString("%1").arg(offset, 0, 'f', 2));
+	wrFloat(placebo_settings, "placebo_settings/slope_offset", offset, 2);
 }
 
 float Settings::GetPlaceboToneMappingSplineContrast() const
 {
-	return placebo_settings.value("placebo_settings/spline_contrast", 0.5).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/spline_contrast", 0.5);
 }
 
 void Settings::SetPlaceboToneMappingSplineContrast(float contrast)
 {
-	placebo_settings.setValue("placebo_settings/spline_contrast", QString("%1").arg(contrast, 0, 'f', 2));
+	wrFloat(placebo_settings, "placebo_settings/spline_contrast", contrast, 2);
 }
 
 float Settings::GetPlaceboToneMappingReinhardContrast() const
 {
-	return placebo_settings.value("placebo_settings/reinhard_contrast", 0.5).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/reinhard_contrast", 0.5);
 }
 
 void Settings::SetPlaceboToneMappingReinhardContrast(float contrast)
 {
-	placebo_settings.setValue("placebo_settings/reinhard_contrast", QString("%1").arg(contrast, 0, 'f', 2));
+	wrFloat(placebo_settings, "placebo_settings/reinhard_contrast", contrast, 2);
 }
 
 float Settings::GetPlaceboToneMappingLinearKnee() const
 {
-	return placebo_settings.value("placebo_settings/linear_knee", 0.3).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/linear_knee", 0.3);
 }
 
 void Settings::SetPlaceboToneMappingLinearKnee(float knee)
 {
-	placebo_settings.setValue("placebo_settings/linear_knee", QString("%1").arg(knee, 0, 'f', 2));
+	wrFloat(placebo_settings, "placebo_settings/linear_knee", knee, 2);
 }
 
 float Settings::GetPlaceboToneMappingExposure() const
 {
-	return placebo_settings.value("placebo_settings/exposure", 1.0).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/exposure", 1.0);
 }
 
 void Settings::SetPlaceboToneMappingExposure(float exposure)
 {
-	placebo_settings.setValue("placebo_settings/exposure", QString("%1").arg(exposure, 0, 'f', 1));
+	wrFloat(placebo_settings, "placebo_settings/exposure", exposure, 1);
 }
 
 bool Settings::GetPlaceboToneMappingInverseToneMappingEnabled() const
 {
-	QString value = placebo_settings.value("placebo_settings/inverse_tone_mapping", "no").toString();
-	bool enabled;
-	if(value == "yes")
-		enabled = true;
-	else
-		enabled = false;
-	return enabled;
+	return rdYesNo(placebo_settings, "placebo_settings/inverse_tone_mapping", false, false);
 }
 
 void Settings::SetPlaceboToneMappingInverseToneMappingEnabled(bool enabled)
 {
-	if(enabled)
-		placebo_settings.setValue("placebo_settings/inverse_tone_mapping", "yes");
-	else
-		placebo_settings.setValue("placebo_settings/inverse_tone_mapping", "no");
+	wrYesNo(placebo_settings, "placebo_settings/inverse_tone_mapping", enabled);
 }
 
 static const QMap<PlaceboToneMappingMetadata, QString> placebo_tone_mapping_metadata_values = {
@@ -2072,8 +1923,7 @@ static const PlaceboToneMappingMetadata placebo_tone_mapping_metadata_default = 
 
 PlaceboToneMappingMetadata Settings::GetPlaceboToneMappingMetadata() const
 {
-	auto v = placebo_settings.value("placebo_settings/tone_map_metadata", placebo_tone_mapping_metadata_values[placebo_tone_mapping_metadata_default]).toString();
-	return placebo_tone_mapping_metadata_values.key(v, placebo_tone_mapping_metadata_default);
+	return rdEnum(placebo_settings, "placebo_settings/tone_map_metadata", placebo_tone_mapping_metadata_values, placebo_tone_mapping_metadata_default);
 }
 
 void Settings::SetPlaceboToneMappingMetadata(PlaceboToneMappingMetadata function)
@@ -2083,7 +1933,7 @@ void Settings::SetPlaceboToneMappingMetadata(PlaceboToneMappingMetadata function
 
 int Settings::GetPlaceboToneMappingToneLutSize() const
 {
-	return placebo_settings.value("placebo_settings/tone_lut_size", 256).toInt();
+	return rd<int>(placebo_settings, "placebo_settings/tone_lut_size", 256);
 }
 
 void Settings::SetPlaceboToneMappingToneLutSize(int size)
@@ -2093,22 +1943,22 @@ void Settings::SetPlaceboToneMappingToneLutSize(int size)
 
 float Settings::GetPlaceboToneMappingContrastRecovery() const
 {
-	return placebo_settings.value("placebo_settings/contrast_recovery", 0.0).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/contrast_recovery", static_cast<float>(placebo_contrast_recovery_default));
 }
 
 void Settings::SetPlaceboToneMappingContrastRecovery(float recovery)
 {
-	placebo_settings.setValue("placebo_settings/contrast_recovery", QString("%1").arg(recovery, 0, 'f', 2));
+	wrFloat(placebo_settings, "placebo_settings/contrast_recovery", recovery, 2);
 }
 
 float Settings::GetPlaceboToneMappingContrastSmoothness() const
 {
-	return placebo_settings.value("placebo_settings/contrast_smoothness", 3.5).toFloat();
+	return rd<float>(placebo_settings, "placebo_settings/contrast_smoothness", 3.5);
 }
 
 void Settings::SetPlaceboToneMappingContrastSmoothness(float smoothness)
 {
-	placebo_settings.setValue("placebo_settings/contrast_smoothness", QString("%1").arg(smoothness, 0, 'f', 1));
+	wrFloat(placebo_settings, "placebo_settings/contrast_smoothness", smoothness, 1);
 }
 
 void Settings::LoadProfiles()
@@ -2134,20 +1984,50 @@ void Settings::SaveProfiles()
 	default_settings.endArray();
 }
 
+std::array<uint, 4> Settings::GetDpadTouchShortcuts() const
+{
+	return { GetDpadTouchShortcut1(), GetDpadTouchShortcut2(), GetDpadTouchShortcut3(), GetDpadTouchShortcut4() };
+}
+
+std::array<uint, 4> Settings::GetStreamMenuShortcuts() const
+{
+	return { GetStreamMenuShortcut1(), GetStreamMenuShortcut2(), GetStreamMenuShortcut3(), GetStreamMenuShortcut4() };
+}
+
+uint32_t Settings::ShortcutButtonMask(const std::array<uint, 4> &shortcuts)
+{
+	uint32_t mask = 0;
+	for(uint shortcut : shortcuts)
+	{
+		if(shortcut > 0)
+			mask |= 1 << (shortcut - 1);
+	}
+	return mask;
+}
+
+QString Settings::ShortcutButtonString(const std::array<uint, 4> &shortcuts)
+{
+	QString shortcut_string = "";
+	for(uint shortcut : shortcuts)
+	{
+		if(!shortcut)
+			continue;
+		if(!shortcut_string.isEmpty())
+			shortcut_string.append("+");
+		shortcut_string.append(GetChiakiControllerButtonName(1 << (shortcut - 1)));
+	}
+	return shortcut_string;
+}
+
 void Settings::DeleteProfile(QString profile)
 {
+	// 清空被删 profile 的全部分组（主机、映射、keymap 等），不再把当前 profile 的数据写进去
 	QSettings delete_profile(QCoreApplication::organizationName(), QStringLiteral("%1-%2").arg(QCoreApplication::applicationName(), profile));
-	registered_hosts.clear();
-	manual_hosts.clear();
-	controller_mappings.clear();
-	SaveRegisteredHosts(&delete_profile);
-	SaveHiddenHosts(&delete_profile);
-	SaveManualHosts(&delete_profile);
-	SaveControllerMappings(&delete_profile);
-	delete_profile.remove("settings");
+	delete_profile.clear();
 	profiles.removeOne(profile);
 	SaveProfiles();
 	emit ProfilesUpdated();
+	// 与原先一致：从当前 profile 重新加载（删的若正是当前 profile，结果为空）
 	LoadRegisteredHosts();
 	LoadHiddenHosts();
 	LoadManualHosts();
@@ -2159,8 +2039,6 @@ void Settings::LoadRegisteredHosts(QSettings *qsettings)
 	if(!qsettings)
 		qsettings = &settings;
 	registered_hosts.clear();
-	nickname_registered_hosts.clear();
-	ps4s_registered = 0;
 
 	int count = qsettings->beginReadArray("registered_hosts");
 	for(int i=0; i<count; i++)
@@ -2168,12 +2046,23 @@ void Settings::LoadRegisteredHosts(QSettings *qsettings)
 		qsettings->setArrayIndex(i);
 		RegisteredHost host = RegisteredHost::LoadFromSettings(qsettings);
 		registered_hosts[host.GetServerMAC()] = host;
+	}
+	qsettings->endArray();
+	RebuildDerivedHostIndexes();
+	emit RegisteredHostsUpdated();
+}
+
+void Settings::RebuildDerivedHostIndexes()
+{
+	// 昵称索引和 PS4 计数都由 registered_hosts 推导，增删后整体重算
+	nickname_registered_hosts.clear();
+	ps4s_registered = 0;
+	for(const auto &host : registered_hosts)
+	{
 		nickname_registered_hosts[host.GetServerNickname()] = host;
 		if(!chiaki_target_is_ps5(host.GetTarget()))
 			ps4s_registered++;
 	}
-	qsettings->endArray();
-	emit RegisteredHostsUpdated();
 }
 
 void Settings::SaveRegisteredHosts(QSettings *qsettings)
@@ -2194,7 +2083,7 @@ void Settings::SaveRegisteredHosts(QSettings *qsettings)
 void Settings::AddRegisteredHost(const RegisteredHost &host)
 {
 	registered_hosts[host.GetServerMAC()] = host;
-	nickname_registered_hosts[host.GetServerNickname()] = host;
+	RebuildDerivedHostIndexes();
 	SaveRegisteredHosts();
 	emit RegisteredHostsUpdated();
 }
@@ -2204,6 +2093,7 @@ void Settings::RemoveRegisteredHost(const HostMAC &mac)
 	if(!registered_hosts.contains(mac))
 		return;
 	registered_hosts.remove(mac);
+	RebuildDerivedHostIndexes();
 	SaveRegisteredHosts();
 	emit RegisteredHostsUpdated();
 }
@@ -2416,10 +2306,10 @@ void Settings::SetControllerButtonMapping(int chiaki_button, Qt::Key key)
 	settings.setValue(ControllerButtonSettingsKey(chiaki_button), QKeySequence(key).toString());
 }
 
-QMap<int, Qt::Key> Settings::GetControllerMapping()
+// 默认键盘映射，GetControllerMapping/ClearKeyMapping 共用
+static const QMap<int, Qt::Key> &DefaultKeyMap()
 {
-	// Initialize with default values
-	QMap<int, Qt::Key> result =
+	static const QMap<int, Qt::Key> default_key_map =
 	{
 		{CHIAKI_CONTROLLER_BUTTON_CROSS     , Qt::Key::Key_Return},
 		{CHIAKI_CONTROLLER_BUTTON_MOON      , Qt::Key::Key_Backspace},
@@ -2448,6 +2338,13 @@ QMap<int, Qt::Key> Settings::GetControllerMapping()
 		{static_cast<int>(ControllerButtonExt::ANALOG_STICK_RIGHT_Y_UP)  , Qt::Key::Key_PageUp},
 		{static_cast<int>(ControllerButtonExt::ANALOG_STICK_RIGHT_Y_DOWN), Qt::Key::Key_PageDown}
 	};
+	return default_key_map;
+}
+
+QMap<int, Qt::Key> Settings::GetControllerMapping()
+{
+	// Initialize with default values
+	QMap<int, Qt::Key> result = DefaultKeyMap();
 
 	// Then fill in from settings
 	auto chiaki_buttons = result.keys();
@@ -2463,39 +2360,8 @@ QMap<int, Qt::Key> Settings::GetControllerMapping()
 
 void Settings::ClearKeyMapping()
 {
-	// Initialize with default values
-	QMap<int, Qt::Key> result =
-	{
-		{CHIAKI_CONTROLLER_BUTTON_CROSS     , Qt::Key::Key_Return},
-		{CHIAKI_CONTROLLER_BUTTON_MOON      , Qt::Key::Key_Backspace},
-		{CHIAKI_CONTROLLER_BUTTON_BOX       , Qt::Key::Key_Backslash},
-		{CHIAKI_CONTROLLER_BUTTON_PYRAMID   , Qt::Key::Key_C},
-		{CHIAKI_CONTROLLER_BUTTON_DPAD_LEFT , Qt::Key::Key_Left},
-		{CHIAKI_CONTROLLER_BUTTON_DPAD_RIGHT, Qt::Key::Key_Right},
-		{CHIAKI_CONTROLLER_BUTTON_DPAD_UP   , Qt::Key::Key_Up},
-		{CHIAKI_CONTROLLER_BUTTON_DPAD_DOWN , Qt::Key::Key_Down},
-		{CHIAKI_CONTROLLER_BUTTON_L1        , Qt::Key::Key_2},
-		{CHIAKI_CONTROLLER_BUTTON_R1        , Qt::Key::Key_3},
-		{CHIAKI_CONTROLLER_BUTTON_L3        , Qt::Key::Key_5},
-		{CHIAKI_CONTROLLER_BUTTON_R3        , Qt::Key::Key_6},
-		{CHIAKI_CONTROLLER_BUTTON_OPTIONS   , Qt::Key::Key_O},
-		{CHIAKI_CONTROLLER_BUTTON_SHARE     , Qt::Key::Key_F},
-		{CHIAKI_CONTROLLER_BUTTON_TOUCHPAD  , Qt::Key::Key_T},
-		{CHIAKI_CONTROLLER_BUTTON_PS        , Qt::Key::Key_Escape},
-		{CHIAKI_CONTROLLER_ANALOG_BUTTON_L2 , Qt::Key::Key_1},
-		{CHIAKI_CONTROLLER_ANALOG_BUTTON_R2 , Qt::Key::Key_4},
-		{static_cast<int>(ControllerButtonExt::ANALOG_STICK_LEFT_X_UP)   , Qt::Key::Key_BracketRight},
-		{static_cast<int>(ControllerButtonExt::ANALOG_STICK_LEFT_X_DOWN) , Qt::Key::Key_BracketLeft},
-		{static_cast<int>(ControllerButtonExt::ANALOG_STICK_LEFT_Y_UP)   , Qt::Key::Key_Insert},
-		{static_cast<int>(ControllerButtonExt::ANALOG_STICK_LEFT_Y_DOWN) , Qt::Key::Key_Delete},
-		{static_cast<int>(ControllerButtonExt::ANALOG_STICK_RIGHT_X_UP)  , Qt::Key::Key_Equal},
-		{static_cast<int>(ControllerButtonExt::ANALOG_STICK_RIGHT_X_DOWN), Qt::Key::Key_Minus},
-		{static_cast<int>(ControllerButtonExt::ANALOG_STICK_RIGHT_Y_UP)  , Qt::Key::Key_PageUp},
-		{static_cast<int>(ControllerButtonExt::ANALOG_STICK_RIGHT_Y_DOWN), Qt::Key::Key_PageDown}
-	};
-
-	// Then fill in from settings
-	auto chiaki_buttons = result.keys();
+	// 只用默认表的按钮集合
+	const auto chiaki_buttons = DefaultKeyMap().keys();
 	for(auto chiaki_button : chiaki_buttons)
 	{
 		const QString key_name = ControllerButtonSettingsKey(chiaki_button);

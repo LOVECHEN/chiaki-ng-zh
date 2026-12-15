@@ -16,8 +16,6 @@ public:
 
     void makeGetRequest(const QString& url, const QString& authHeader, QString contentType = "application/json");
 
-    static QString generateBearerAuthHeader(QString bearerToken);
-
     static QString generateBasicAuthHeader(QString username, QString password);
 
 
@@ -25,15 +23,13 @@ signals:
     void requestFinished(const QString& url, const QJsonDocument& jsonDocument);
     void requestError(const QString& url, const QString& error, const QNetworkReply::NetworkError& err);
 
-private slots:
-    void onRequestFinished(QNetworkReply* reply);
-
 private:
+    void onRequestFinished(QNetworkReply* reply, const QString& url);
     void makeRequest(bool post, const QString& url, const QString& authHeader, QString contentType,
                      QString body = nullptr);
 
-    QNetworkAccessManager* networkManager;
-    QHash<QNetworkReply *, QString> currentReplies;
+    // 进程级共享，复用连接与 TLS 会话
+    static QNetworkAccessManager* sharedNetworkManager();
 };
 
 #endif //JSONREQUESTER_H

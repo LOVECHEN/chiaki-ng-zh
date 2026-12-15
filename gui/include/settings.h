@@ -12,6 +12,8 @@
 #include <QMap>
 #include <QRect>
 
+#include <array>
+
 enum class ControllerButtonExt
 {
 	// must not overlap with ChiakiControllerButton and ChiakiControllerAnalogButton
@@ -208,7 +210,7 @@ class Settings : public QObject
 		QMap<QString, RegisteredHost> nickname_registered_hosts;
 		QMap<QString, QString> controller_mappings;
 		QList<QString> profiles;
-		size_t ps4s_registered;
+		size_t ps4s_registered = 0;
 		QMap<int, ManualHost> manual_hosts;
 		int manual_hosts_id_next;
 
@@ -227,6 +229,9 @@ class Settings : public QObject
 		void LoadProfiles();
 		void SaveProfiles();
 
+		// 由 registered_hosts 重算 nickname_registered_hosts 和 ps4s_registered
+		void RebuildDerivedHostIndexes();
+
 	public:
 		explicit Settings(const QString &conf, QObject *parent = nullptr);
 
@@ -240,9 +245,6 @@ class Settings : public QObject
 
 		ChiakiDisableAudioVideo GetAudioVideoDisabled() const       { return static_cast<ChiakiDisableAudioVideo>(settings.value("settings/audio_video_disabled", 0).toInt()); }
 		void SetAudioVideoDisabled(ChiakiDisableAudioVideo disabled) { settings.setValue("settings/audio_video_disabled", disabled); }
-
-		bool GetDiscoveryEnabled() const		{ return settings.value("settings/auto_discovery", true).toBool(); }
-		void SetDiscoveryEnabled(bool enabled)	{ settings.setValue("settings/auto_discovery", enabled); }
 
 		QRect GetGeometry() const;
 		void SetGeometry(QRect geometry);
@@ -297,9 +299,6 @@ class Settings : public QObject
 		void SetSteamDeckHapticsEnabled(bool enabled) { settings.setValue("settings/steamdeck_haptics", enabled); }
 #endif
 
-		bool GetAutomaticConnect() const         { return settings.value("settings/automatic_connect", false).toBool(); }
-		void SetAutomaticConnect(bool autoconnect)    { settings.setValue("settings/automatic_connect", autoconnect); }
-
 		bool GetFullscreenDoubleClickEnabled() const	   { return settings.value("settings/fullscreen_doubleclick", false).toBool(); }
 		void SetFullscreenDoubleClickEnabled(bool enabled) { settings.setValue("settings/fullscreen_doubleclick", enabled); }
 
@@ -342,7 +341,7 @@ class Settings : public QObject
 		ChiakiCodec GetCodecPS4() const;
 		ChiakiCodec GetCodecLocalPS5() const;
 		ChiakiCodec GetCodecRemotePS5() const;
-		void SetCodecPS4(ChiakiCodec codec);
+		void SetCodecPS4(ChiakiCodec codec); // 目前没有调用者（UI 不提供 PS4 编码设置），保留
 		void SetCodecLocalPS5(ChiakiCodec codec);
 		void SetCodecRemotePS5(ChiakiCodec codec);
 
@@ -359,7 +358,6 @@ class Settings : public QObject
 		void SetDisplayTargetPrim(int prim);
 
 		Decoder GetDecoder() const;
-		void SetDecoder(Decoder decoder);
 
 		QString GetHardwareDecoder() const;
 		void SetHardwareDecoder(const QString &hw_decoder);
@@ -480,6 +478,13 @@ class Settings : public QObject
 		uint GetStreamMenuShortcut4() const;
 		void SetStreamMenuShortcut4(uint button);
 
+		// 快捷键 1-4（0 表示未设置，否则为按钮位序号 + 1）
+		std::array<uint, 4> GetDpadTouchShortcuts() const;
+		std::array<uint, 4> GetStreamMenuShortcuts() const;
+		// 快捷键 -> 按钮位掩码 / 显示字符串（"按钮+按钮"）
+		static uint32_t ShortcutButtonMask(const std::array<uint, 4> &shortcuts);
+		static QString ShortcutButtonString(const std::array<uint, 4> &shortcuts);
+
 		void DeleteProfile(QString profile);
 
 		QString GetPsnAccountId() const;
@@ -534,8 +539,6 @@ class Settings : public QObject
 		void SetPlaceboDeinterlaceAlgorithm(PlaceboDeinterlaceAlgorithm algorithm);
 		bool GetPlaceboDeinterlaceSkipSpatial() const;
 		void SetPlaceboDeinterlaceSkipSpatial(bool skip);
-		QString GetPlaceboDeinterlacePresetValue() const;
-		QString GetPlaceboDeinterlaceAlgorithmValue() const;
 
 		float GetPlaceboAntiringingStrength() const;
 		void SetPlaceboAntiringingStrength(float strength);
@@ -708,8 +711,6 @@ class Settings : public QObject
 		float GetPlaceboToneMappingContrastSmoothness() const;
 		void SetPlaceboToneMappingContrastSmoothness(float smoothness);
 
-		void PlaceboSettingsApply();
-
 		QList<RegisteredHost> GetRegisteredHosts() const			{ return registered_hosts.values(); }
 		void AddRegisteredHost(const RegisteredHost &host);
 		void RemoveRegisteredHost(const HostMAC &mac);
@@ -728,8 +729,6 @@ class Settings : public QObject
 		QList<ManualHost> GetManualHosts() const 					{ return manual_hosts.values(); }
 		int SetManualHost(const ManualHost &host);
 		void RemoveManualHost(int id);
-		bool GetManualHostExists(int id)							{ return manual_hosts.contains(id); }
-		ManualHost GetManualHost(int id) const						{ return manual_hosts[id]; }
 
 		QMap<QString, QString> GetControllerMappings() const		{ return controller_mappings; }
 		void SetControllerMapping(const QString &vidpid, const QString &mapping);
@@ -747,7 +746,6 @@ class Settings : public QObject
 		void ControllerMappingsUpdated();
 		void CurrentProfileChanged();
 		void ProfilesUpdated();
-		void PlaceboSettingsUpdated();
 };
 
 #endif // CHIAKI_SETTINGS_H

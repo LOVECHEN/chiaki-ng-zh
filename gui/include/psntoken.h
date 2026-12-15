@@ -2,19 +2,16 @@
 #define PSNTOKEN_H
 
 #include "settings.h"
-#include "chiaki/log.h"
 
-#include <ostream>
+#include <QJsonDocument>
 #include <QNetworkReply>
 #include <qobject.h>
-#include <sstream>
 
 class PSNToken : public QObject {
     Q_OBJECT
 
 public:
     PSNToken(Settings *settings, QObject* parent = nullptr);
-    void InitPsnToken(QString redirectCode);
     void RefreshPsnToken(QString refreshToken);
 
 signals:

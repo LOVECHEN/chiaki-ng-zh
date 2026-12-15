@@ -42,8 +42,9 @@ int main(int argc, char *argv[]) { return real_main(argc, argv); }
 #include <QMap>
 #include <QSurfaceFormat>
 
+#include <memory>
+
 Q_DECLARE_METATYPE(ChiakiLogLevel)
-Q_DECLARE_METATYPE(ChiakiRegistEventType)
 
 #if defined(CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE) && defined(Q_OS_LINUX)
 #include <QtPlugin>
@@ -71,7 +72,6 @@ int real_main(int argc, char *argv[])
 	qRegisterMetaType<RegisteredHost>();
 	qRegisterMetaType<HostMAC>();
 	qRegisterMetaType<ChiakiQuitReason>();
-	qRegisterMetaType<ChiakiRegistEventType>();
 	qRegisterMetaType<ChiakiLogLevel>();
 
 	QGuiApplication::setOrganizationName("Chiaki");
@@ -102,11 +102,6 @@ int real_main(int argc, char *argv[])
 
 	qputenv("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu");
 #if defined(Q_OS_WIN)
-	const size_t cSize = strlen(argv[0])+1;
-	wchar_t wc[cSize];
-	mbstowcs (wc, argv[0], cSize);
-	QString import_path = QFileInfo(QString::fromWCharArray(wc)).dir().absolutePath() + "/qml";
-	qputenv("QML_IMPORT_PATH", import_path.toUtf8());
 	// Microsoft's OpenCL, OpenGL and Vulkan Compatibility Pack adds the Dozen driver (Vulkan on
 	// D3D12) beside the GPU's own, and loading it can crash the app even when it isn't used. Where
 	// Dozen is the only Vulkan driver, Vulkan then finds no device and chiaki-ng uses OpenGL,
@@ -143,6 +138,10 @@ int real_main(int argc, char *argv[])
 	QtWebEngineQuick::initialize();
 #endif
 	QApplication app(argc, argv);
+#if defined(Q_OS_WIN)
+	// QML 引擎在之后创建主窗口时才读取 QML_IMPORT_PATH；applicationDirPath 能正确处理非 ASCII 路径
+	qputenv("QML_IMPORT_PATH", (QCoreApplication::applicationDirPath() + "/qml").toUtf8());
+#endif
 
 #ifdef Q_OS_MACOS
 	QGuiApplication::setWindowIcon(QIcon(":/icons/chiaking_macos.svg"));
@@ -200,32 +199,35 @@ int real_main(int argc, char *argv[])
 	QStringList args = parser.positionalArguments();
 
 	Settings settings(parser.isSet(profile_option) ? parser.value(profile_option) : QString());
-	// 按设置（默认跟随系统）加载界面语言
-	ChiakiTranslation::Apply(settings.GetLanguage());
 	bool exit_app_on_stream_exit = parser.isSet(stream_exit_option);
 	if(parser.isSet(profile_option))
 		settings.SetCurrentProfile(parser.value(profile_option));
-	Settings alt_settings(parser.isSet(profile_option) ? "" : settings.GetCurrentProfile());
+	// 实际生效的 profile：给了 --profile 就是它；否则是上次选中的 profile（为空时就是默认 profile 本身）
+	std::unique_ptr<Settings> current_profile_settings;
+	Settings *active_settings = &settings;
+	if(!parser.isSet(profile_option) && !settings.GetCurrentProfile().isEmpty())
+	{
+		current_profile_settings = std::make_unique<Settings>(settings.GetCurrentProfile());
+		active_settings = current_profile_settings.get();
+	}
+	// 按生效 profile 的设置（默认跟随系统）加载界面语言
+	ChiakiTranslation::Apply(active_settings->GetLanguage());
 	if(!settings.GetCurrentProfile().isEmpty())
 		QGuiApplication::setApplicationDisplayName(QString("chiaki-ng:%1").arg(settings.GetCurrentProfile()));
-	bool use_alt_settings = false;
-	if(!parser.isSet(profile_option))
-		use_alt_settings = true;
 
 	if(parser.isSet(opengl_option))
 	{
-		Settings *active_settings = use_alt_settings ? &alt_settings : &settings;
 		active_settings->SetRenderBackend(RenderBackend::OpenGL);
 		active_settings->SetVulkanStartupPending(false);
 		active_settings->Sync();
 	}
 
 	if(args.length() == 0)
-		return RunMain(app, use_alt_settings ? &alt_settings : &settings, exit_app_on_stream_exit);
+		return RunMain(app, active_settings, exit_app_on_stream_exit);
 
 	if(args[0] == "list")
 	{
-		for(const auto &host : settings.GetRegisteredHosts())
+		for(const auto &host : active_settings->GetRegisteredHosts())
 			printf("Host: %s \n", host.GetServerNickname().toLocal8Bit().constData());
 		return 0;
 	}
@@ -247,7 +249,7 @@ int real_main(int argc, char *argv[])
 				parser.showHelp(1);
 
 			bool found = false;
-			for(const auto &temphost : settings.GetRegisteredHosts())
+			for(const auto &temphost : active_settings->GetRegisteredHosts())
 			{
 				if(temphost.GetServerNickname() == args[1])
 				{
@@ -282,7 +284,6 @@ int real_main(int argc, char *argv[])
 				printf("Given morning has invalid size (expected %llu, got %" PRIdQSIZETYPE")\n",
 					(unsigned long long)sizeof(ChiakiConnectInfo::morning),
 					morning.length());
-				printf("Given morning has invalid size (expected %llu)", (unsigned long long)sizeof(ChiakiConnectInfo::morning));
 				return 1;
 			}
 		}
@@ -307,7 +308,7 @@ int real_main(int argc, char *argv[])
 		}
 		
 		StreamSessionConnectInfo connect_info(
-				use_alt_settings ? &alt_settings : &settings,
+				active_settings,
 				target,
 				std::move(host),
 				QString(),

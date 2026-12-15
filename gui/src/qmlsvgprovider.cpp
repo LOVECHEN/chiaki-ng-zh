@@ -28,7 +28,9 @@ QImage QmlSvgProvider::requestImage(const QString &id, QSize *size, const QSize 
     return {};
 }
 
-QImage QmlSvgProvider::drawConsoleImage(const QString &file_name, const QString &state, QSize *size, const QSize &requested_size) const
+// 按 view_box 等比缩放到图片中央，依次绘制两个元素；第二个元素使用 second_mode 合成
+static QImage drawSvgElements(const QString &file_name, const QString &first_id, const QString &second_id,
+        QPainter::CompositionMode second_mode, QSize *size, const QSize &requested_size)
 {
     QSvgRenderer renderer(file_name);
     QRectF view_box = renderer.viewBoxF();
@@ -67,8 +69,10 @@ QImage QmlSvgProvider::drawConsoleImage(const QString &file_name, const QString 
         dst = dst.translated(icon_rect.left(), icon_rect.top());
         renderer.render(&painter, id, dst);
     };
-    render_element(painter, state);
-    render_element(painter, "console");
+    render_element(painter, first_id);
+    if (second_mode != painter.compositionMode())
+        painter.setCompositionMode(second_mode);
+    render_element(painter, second_id);
     painter.end();
 
     if (size)
@@ -77,52 +81,13 @@ QImage QmlSvgProvider::drawConsoleImage(const QString &file_name, const QString 
     return img;
 }
 
+QImage QmlSvgProvider::drawConsoleImage(const QString &file_name, const QString &state, QSize *size, const QSize &requested_size) const
+{
+    return drawSvgElements(file_name, state, QStringLiteral("console"), QPainter::CompositionMode_SourceOver, size, requested_size);
+}
+
 QImage QmlSvgProvider::drawButtonImage(const QString &file_name, const QString &button, QSize *size, const QSize &requested_size) const
 {
-    QSvgRenderer renderer(file_name);
-    QRectF view_box = renderer.viewBoxF();
-    if (view_box.width() < 0.00001f || view_box.height() < 0.00001f)
-        return {};
-
-    QSize img_size = requested_size.isEmpty() ? renderer.defaultSize() : requested_size;
-    float icon_aspect = view_box.width() / view_box.height();
-    float img_aspect = (float)img_size.width() / (float)img_size.height();
-    QRectF icon_rect;
-    if (img_aspect > icon_aspect) {
-        icon_rect.setHeight(img_size.height());
-        icon_rect.setWidth((float)img_size.height() * icon_aspect);
-        icon_rect.moveTop(0.0f);
-        icon_rect.moveLeft(((float)img_size.width() - icon_rect.width()) * 0.5f);
-    } else {
-        icon_rect.setWidth(img_size.width());
-        icon_rect.setHeight((float)img_size.width() / icon_aspect);
-        icon_rect.moveLeft(0.0f);
-        icon_rect.moveTop(((float)img_size.height() - icon_rect.height()) * 0.5f);
-    }
-
-    QImage img(img_size, QImage::Format_ARGB32_Premultiplied);
-    img.fill(Qt::transparent);
-    QPainter painter(&img);
-    painter.setRenderHint(QPainter::Antialiasing);
-
-    auto render_element = [&view_box, &icon_rect, &renderer](QPainter &painter, const QString &id) {
-        QRectF src = renderer.boundsOnElement(id);
-        QRectF dst = src.translated(-view_box.left(), -view_box.top());
-        dst = QRectF(
-                icon_rect.width() * dst.left() / view_box.width(),
-                icon_rect.height() * dst.top() / view_box.height(),
-                icon_rect.width() * dst.width() / view_box.width(),
-                icon_rect.height() * dst.height() / view_box.height());
-        dst = dst.translated(icon_rect.left(), icon_rect.top());
-        renderer.render(&painter, id, dst);
-    };
-    render_element(painter, "circle");
-    painter.setCompositionMode(QPainter::CompositionMode_Clear);
-    render_element(painter, button);
-    painter.end();
-
-    if (size)
-        *size = img_size;
-
-    return img;
+    // 先画圆底，再用 Clear 把按钮图形挖空
+    return drawSvgElements(file_name, QStringLiteral("circle"), button, QPainter::CompositionMode_Clear, size, requested_size);
 }

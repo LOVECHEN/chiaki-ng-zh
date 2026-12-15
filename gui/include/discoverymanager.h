@@ -28,11 +28,15 @@ Q_DECLARE_METATYPE(DiscoveryHost)
 
 struct ManualService
 {
-	~ManualService() { chiaki_discovery_service_fini(&service); }
+	~ManualService() { if(inited) chiaki_discovery_service_fini(&service); }
 
 	class DiscoveryManager *manager;
+	QString host;
+	// 以下两项只在主线程读写（发现线程的回调会投递到主线程）
 	bool discovered = false;
 	DiscoveryHost discovery_host;
+	// chiaki_discovery_service_init 成功后才为 true，失败时析构不能 fini
+	bool inited = false;
 	ChiakiDiscoveryService service;
 };
 
@@ -46,7 +50,6 @@ class DiscoveryManager : public QObject
 
 	private:
 		ChiakiLog log;
-		QList<ChiakiDiscoveryService> services;
 		ChiakiDiscoveryService service;
 		ChiakiDiscoveryService service_ipv6;
 		bool service_active;

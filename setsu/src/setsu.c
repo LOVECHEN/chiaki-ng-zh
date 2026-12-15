@@ -91,8 +91,6 @@ struct setsu_t
 bool get_dev_ids(const char *path, uint32_t *vendor_id, uint32_t *model_id);
 static void scan_udev(Setsu *setsu);
 static void update_udev_device(Setsu *setsu, struct udev_device *dev);
-static SetsuDevice *connect(Setsu *setsu, const char *path);
-static void disconnect(Setsu *setsu, SetsuDevice *dev);
 static void poll_device(Setsu *setsu, SetsuDevice *dev, SetsuEventCb cb, void *user);
 static void device_event(Setsu *setsu, SetsuDevice *dev, struct input_event *ev, SetsuEventCb cb, void *user);
 static void device_drain(Setsu *setsu, SetsuDevice *dev, SetsuEventCb cb, void *user);
@@ -502,9 +500,7 @@ static void poll_device(Setsu *setsu, SetsuDevice *dev, SetsuEventCb cb, void *u
 		else if(r == -ENODEV) { break; } // device probably disconnected, udev remove event should follow soon
 		else
 		{
-			char buf[256];
-			strerror_r(-r, buf, sizeof(buf));
-			SETSU_LOG("evdev poll failed: %s\n", buf);
+			SETSU_LOG("evdev poll failed: %s\n", strerror(-r));
 			break;
 		}
 	}
@@ -523,12 +519,6 @@ static uint64_t button_from_evdev(int key)
 
 static void device_event(Setsu *setsu, SetsuDevice *dev, struct input_event *ev, SetsuEventCb cb, void *user)
 {
-#if 0
-	SETSU_LOG("Event: %s %s %d\n",
-		libevdev_event_type_get_name(ev->type),
-		libevdev_event_code_get_name(ev->type, ev->code),
-		ev->value);
-#endif
 	if(ev->type == EV_SYN && ev->code == SYN_REPORT)
 	{
 		device_drain(setsu, dev, cb, user);

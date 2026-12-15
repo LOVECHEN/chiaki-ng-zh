@@ -128,19 +128,43 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_http_response_parse(ChiakiHttpResponse *res
 	return chiaki_http_header_parse(&response->headers, buf, buf_size);
 }
 
-CHIAKI_EXPORT ChiakiErrorCode chiaki_recv_http_header(int sock, char *buf, size_t buf_size, size_t *header_size, size_t *received_size, ChiakiStopPipe *stop_pipe, uint64_t timeout_ms)
+/**
+ * 增量扫描 HTTP 头结尾 "\r\n\r\n"，状态保存在 *nl_state 中，可跨多次调用。
+ * 0 = "", 1 = "\r", 2 = "\r\n", 3 = "\r\n\r", 4 = "\r\n\r\n"（结束）
+ * @return 找到结尾时为 true，*consumed 为本段中到结尾（含）为止的字节数
+ */
+static bool http_scan_header_end(const char *buf, size_t size, int *nl_state, size_t *consumed)
 {
-	// 0 = ""
-	// 1 = "\r"
-	// 2 = "\r\n"
-	// 3 = "\r\n\r"
-	// 4 = "\r\n\r\n" (final)
-	int nl_state = 0;
 	static const int transitions_r[] = { 1, 1, 3, 1 };
 	static const int transitions_n[] = { 0, 2, 0, 4 };
+	for(size_t i=0; i<size; i++)
+	{
+		switch(buf[i])
+		{
+			case '\r':
+				*nl_state = transitions_r[*nl_state];
+				break;
+			case '\n':
+				*nl_state = transitions_n[*nl_state];
+				break;
+			default:
+				*nl_state = 0;
+				break;
+		}
+		if(*nl_state == 4)
+		{
+			*consumed = i + 1;
+			return true;
+		}
+	}
+	return false;
+}
+
+CHIAKI_EXPORT ChiakiErrorCode chiaki_recv_http_header(chiaki_socket_t sock, char *buf, size_t buf_size, size_t *header_size, size_t *received_size, ChiakiStopPipe *stop_pipe, uint64_t timeout_ms)
+{
+	int nl_state = 0;
 	uint64_t deadline_ms = timeout_ms == UINT64_MAX ? UINT64_MAX : chiaki_time_now_monotonic_ms() + timeout_ms;
 
-	char *start = buf;
 	*received_size = 0;
 	while(true)
 	{
@@ -165,7 +189,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_recv_http_header(int sock, char *buf, size_
 		CHIAKI_SSIZET_TYPE received;
 		do
 		{
-			received = recv(sock, start + *received_size, (int)(buf_size - *received_size), 0);
+			received = recv(sock, buf + *received_size, (int)(buf_size - *received_size), 0);
 #if _WIN32
 		} while(false);
 #else
@@ -185,32 +209,12 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_recv_http_header(int sock, char *buf, size_
 		if(received <= 0)
 			return received == 0 ? CHIAKI_ERR_DISCONNECTED : CHIAKI_ERR_NETWORK;
 
-		*received_size += received;
-		buf = start + (*received_size - received);
-		for(; received > 0; buf++, received--)
+		size_t chunk_start = *received_size;
+		*received_size += (size_t)received;
+		size_t consumed;
+		if(http_scan_header_end(buf + chunk_start, (size_t)received, &nl_state, &consumed))
 		{
-			switch(*buf)
-			{
-				case '\r':
-					nl_state = transitions_r[nl_state];
-					break;
-				case '\n':
-					nl_state = transitions_n[nl_state];
-					break;
-				default:
-					nl_state = 0;
-					break;
-			}
-			if(nl_state == 4)
-			{
-				received--;
-				break;
-			}
-		}
-
-		if(nl_state == 4)
-		{
-			*header_size = *received_size - received;
+			*header_size = chunk_start + consumed;
 			break;
 		}
 	}
@@ -222,14 +226,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_send_recv_http_header_psn(ChiakiRudp rudp, 
 	uint16_t *remote_counter, char *send_buf, size_t send_buf_size,
 	char *buf, size_t buf_size, size_t *header_size, size_t *received_size)
 {
-	// 0 = ""
-	// 1 = "\r"
-	// 2 = "\r\n"
-	// 3 = "\r\n\r"
-	// 4 = "\r\n\r\n" (final)
 	int nl_state = 0;
-	static const int transitions_r[] = { 1, 1, 3, 1 };
-	static const int transitions_n[] = { 0, 2, 0, 4 };
 
 	*received_size = 0;
 	size_t received;
@@ -256,33 +253,13 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_send_recv_http_header_psn(ChiakiRudp rudp, 
 		return CHIAKI_ERR_DISCONNECTED;
 
 	*received_size += received;
-	for(; received > 0; buf++, received--)
-	{
-		switch(*buf)
-		{
-			case '\r':
-				nl_state = transitions_r[nl_state];
-				break;
-			case '\n':
-				nl_state = transitions_n[nl_state];
-				break;
-			default:
-				nl_state = 0;
-				break;
-		}
-		if(nl_state == 4)
-		{
-			received--;
-			break;
-		}
-	}
-
-	if(nl_state != 4)
+	size_t consumed;
+	if(!http_scan_header_end(buf, received, &nl_state, &consumed))
 	{
 		CHIAKI_LOGE(log, "Http session message response has no complete header");
 		return CHIAKI_ERR_INVALID_RESPONSE;
 	}
-	*header_size = *received_size - received;
+	*header_size = consumed;
 
 	return CHIAKI_ERR_SUCCESS;
 }

@@ -51,6 +51,22 @@ static void stream_connection_takion_data_rumble(ChiakiStreamConnection *stream_
 static void stream_connection_takion_data_pad_info(ChiakiStreamConnection *stream_connection, uint8_t *buf, size_t buf_size);
 static void stream_connection_takion_data_trigger_effects(ChiakiStreamConnection *stream_connection, uint8_t *buf, size_t buf_size);
 static ChiakiErrorCode stream_connection_send_big(ChiakiStreamConnection *stream_connection);
+/**
+ * 把 TakionMessage 用 protobuf 编码到调用方提供的缓冲区并作为 DATA 消息发送。
+ * 缓冲区大小由调用方决定（各消息的上限保持原样）。
+ */
+static ChiakiErrorCode stream_connection_send_pb(ChiakiStreamConnection *stream_connection, const tkproto_TakionMessage *msg,
+		uint8_t *buf, size_t buf_size, uint8_t chunk_flags, uint16_t channel, const char *name)
+{
+	pb_ostream_t stream = pb_ostream_from_buffer(buf, buf_size);
+	if(!pb_encode(&stream, tkproto_TakionMessage_fields, msg))
+	{
+		CHIAKI_LOGE(stream_connection->log, "StreamConnection %s protobuf encoding failed", name);
+		return CHIAKI_ERR_UNKNOWN;
+	}
+	return chiaki_takion_send_message_data(&stream_connection->takion, chunk_flags, channel, buf, stream.bytes_written, NULL);
+}
+
 static ChiakiErrorCode stream_connection_send_controller_connection(ChiakiStreamConnection *stream_connection);
 static ChiakiErrorCode stream_connection_enable_microphone(ChiakiStreamConnection *stream_connection);
 static ChiakiErrorCode stream_connection_send_disconnect(ChiakiStreamConnection *stream_connection);
@@ -538,7 +554,7 @@ static void stream_connection_takion_data_pad_info(ChiakiStreamConnection *strea
 			// sequence number of feedback packet this is responding to
 			uint16_t feedback_packet_seq_num = ntohs(*(chiaki_unaligned_uint16_t *)(buf));
 			// int16_t unknown = ntohs(*(chiaki_unaligned_uint16_t *)(buf + 2));
-			uint32_t timestamp = ntohs(*(chiaki_unaligned_uint32_t *)(buf + 4));
+			uint32_t timestamp = ntohl(*(chiaki_unaligned_uint32_t *)(buf + 4));
 			if(stream_connection->haptic_intensity != buf[20])
 			{
 				stream_connection->haptic_intensity = buf[20];
@@ -782,6 +798,11 @@ static void stream_connection_takion_data_expect_bang(ChiakiStreamConnection *st
 			if(!stream_connection->streaminfo_early_buf)
 			{
 				stream_connection->streaminfo_early_buf = malloc(buf_size);
+				if(!stream_connection->streaminfo_early_buf)
+				{
+					CHIAKI_LOGE(stream_connection->log, "StreamConnection failed to allocate early streaminfo buffer");
+					return;
+				}
 				memcpy(stream_connection->streaminfo_early_buf, buf, buf_size);
 				stream_connection->streaminfo_early_buf_size = buf_size;
 				CHIAKI_LOGI(stream_connection->log, "StreamConnection received streaminfo early, saving ...");
@@ -865,6 +886,16 @@ typedef struct decode_resolutions_context_t
 	size_t video_profiles_count;
 } DecodeResolutionsContext;
 
+/**
+ * 释放尚未交给 video receiver 的已解码 profile 头
+ */
+static void decode_resolutions_context_free(DecodeResolutionsContext *ctx)
+{
+	for(size_t i=0; i<ctx->video_profiles_count; i++)
+		free(ctx->video_profiles[i].header);
+	ctx->video_profiles_count = 0;
+}
+
 static bool pb_decode_resolution(pb_istream_t *stream, const pb_field_t *field, void **arg)
 {
 	DecodeResolutionsContext *ctx = *arg;
@@ -893,6 +924,7 @@ static bool pb_decode_resolution(pb_istream_t *stream, const pb_field_t *field, 
 
 	if(ctx->video_profiles_count >= CHIAKI_VIDEO_PROFILES_MAX)
 	{
+		free(header_buf_padded);
 		CHIAKI_LOGE(ctx->stream_connection->session->log, "Received more resolutions than the maximum");
 		return true;
 	}
@@ -927,11 +959,13 @@ static void stream_connection_takion_data_expect_streaminfo(ChiakiStreamConnecti
 	if(!r)
 	{
 		CHIAKI_LOGE(stream_connection->log, "StreamConnection failed to decode data protobuf");
+		decode_resolutions_context_free(&decode_resolutions_context);
 		return;
 	}
 
 	if(msg.type != tkproto_TakionMessage_PayloadType_STREAMINFO || !msg.has_stream_info_payload)
 	{
+		decode_resolutions_context_free(&decode_resolutions_context);
 		if(msg.type == tkproto_TakionMessage_PayloadType_DISCONNECT)
 		{
 			stream_connection_takion_data_handle_disconnect(stream_connection, buf, buf_size);
@@ -949,6 +983,7 @@ static void stream_connection_takion_data_expect_streaminfo(ChiakiStreamConnecti
 	if(audio_header_buf.size != CHIAKI_AUDIO_HEADER_SIZE)
 	{
 		CHIAKI_LOGE(stream_connection->log, "StreamConnection received invalid audio header in streaminfo");
+		decode_resolutions_context_free(&decode_resolutions_context);
 		goto error;
 	}
 
@@ -1077,7 +1112,6 @@ static ChiakiErrorCode stream_connection_send_big(ChiakiStreamConnection *stream
 	msg.big_payload.ecdh_sig.funcs.encode = chiaki_pb_encode_buf;
 
 	uint8_t buf[2048];
-	size_t buf_size;
 
 	pb_ostream_t stream = pb_ostream_from_buffer(buf, sizeof(buf));
 	bool pbr = pb_encode(&stream, tkproto_TakionMessage_fields, &msg);
@@ -1087,34 +1121,46 @@ static ChiakiErrorCode stream_connection_send_big(ChiakiStreamConnection *stream
 		return CHIAKI_ERR_UNKNOWN;
 	}
 
-	int32_t total_size = stream.bytes_written;
+	size_t total_size = stream.bytes_written;
 	uint32_t mtu = (session->mtu_in < session->mtu_out) ? session->mtu_in : session->mtu_out;
 	// Take into account overhead of network
-	mtu -= 50;
-	uint32_t buf_pos = 0;
-	bool first = true;
-	while((mtu < total_size + 26) || (mtu < total_size + 25 && !first))
+	if(mtu <= 50 + 26)
 	{
+		CHIAKI_LOGE(stream_connection->log, "StreamConnection MTU %u too small to send big", (unsigned int)mtu);
+		return CHIAKI_ERR_INVALID_DATA;
+	}
+	mtu -= 50;
+	size_t buf_pos = 0;
+	bool first = true;
+	// 分片规则与上游一致：首片头 26 字节、后续片 25 字节（原第二个条件被第一个完全覆盖，已删除）
+	while(mtu < total_size + 26)
+	{
+		size_t chunk_size;
 		if(first)
 		{
-			buf_size = mtu - 26;
-			err = chiaki_takion_send_message_data(&stream_connection->takion, 0, 1, buf + buf_pos, buf_size, NULL);
+			chunk_size = mtu - 26;
+			err = chiaki_takion_send_message_data(&stream_connection->takion, 0, 1, buf + buf_pos, chunk_size, NULL);
 			first = false;
 		}
 		else
 		{
-			buf_size = mtu - 25;
-			err = chiaki_takion_send_message_data_cont(&stream_connection->takion, 0, 1, buf + buf_pos, buf_size, NULL);
+			chunk_size = mtu - 25;
+			err = chiaki_takion_send_message_data_cont(&stream_connection->takion, 0, 1, buf + buf_pos, chunk_size, NULL);
 		}
-		buf_pos += buf_size;
-		total_size -= buf_size;
+		if(err != CHIAKI_ERR_SUCCESS)
+		{
+			CHIAKI_LOGE(stream_connection->log, "StreamConnection failed to send big fragment");
+			return err;
+		}
+		buf_pos += chunk_size;
+		total_size -= chunk_size;
 	}
 	if(total_size > 0)
 	{
 		if(first)
-		  err = chiaki_takion_send_message_data(&stream_connection->takion, 1, 1, buf + buf_pos, total_size, NULL);
+			err = chiaki_takion_send_message_data(&stream_connection->takion, 1, 1, buf + buf_pos, total_size, NULL);
 		else
-		  err = chiaki_takion_send_message_data_cont(&stream_connection->takion, 1, 1, buf + buf_pos, total_size, NULL);
+			err = chiaki_takion_send_message_data_cont(&stream_connection->takion, 1, 1, buf + buf_pos, total_size, NULL);
 	}
 	return err;
 }
@@ -1136,18 +1182,7 @@ static ChiakiErrorCode stream_connection_send_controller_connection(ChiakiStream
 		: tkproto_ControllerConnectionPayload_ControllerType_DUALSHOCK4;
 
 	uint8_t buf[2048];
-	size_t buf_size;
-
-	pb_ostream_t stream = pb_ostream_from_buffer(buf, sizeof(buf));
-	bool pbr = pb_encode(&stream, tkproto_TakionMessage_fields, &msg);
-	if(!pbr)
-	{
-		CHIAKI_LOGE(stream_connection->log, "StreamConnection controller connection protobuf encoding failed");
-		return CHIAKI_ERR_UNKNOWN;
-	}
-
-	buf_size = stream.bytes_written;
-	return chiaki_takion_send_message_data(&stream_connection->takion, 1, 1, buf, buf_size, NULL);
+	return stream_connection_send_pb(stream_connection, &msg, buf, sizeof(buf), 1, 1, "controller connection");
 }
 
 static ChiakiErrorCode stream_connection_enable_microphone(ChiakiStreamConnection *stream_connection)
@@ -1171,18 +1206,7 @@ static ChiakiErrorCode stream_connection_enable_microphone(ChiakiStreamConnectio
 	msg.stream_info_payload.has_congestion_control_interval = false;
 
 	uint8_t buf[2048];
-	size_t buf_size;
-
-	pb_ostream_t stream = pb_ostream_from_buffer(buf, sizeof(buf));
-	bool pbr = pb_encode(&stream, tkproto_TakionMessage_fields, &msg);
-	if(!pbr)
-	{
-		CHIAKI_LOGE(stream_connection->log, "StreamConnection controller connection protobuf encoding failed");
-		return CHIAKI_ERR_UNKNOWN;
-	}
-
-	buf_size = stream.bytes_written;
-	return chiaki_takion_send_message_data(&stream_connection->takion, 1, 1, buf, buf_size, NULL);
+	return stream_connection_send_pb(stream_connection, &msg, buf, sizeof(buf), 1, 1, "enable microphone");
 }
 
 static ChiakiErrorCode stream_connection_send_streaminfo_ack(ChiakiStreamConnection *stream_connection)
@@ -1192,18 +1216,7 @@ static ChiakiErrorCode stream_connection_send_streaminfo_ack(ChiakiStreamConnect
 	msg.type = tkproto_TakionMessage_PayloadType_STREAMINFOACK;
 
 	uint8_t buf[3];
-	size_t buf_size;
-
-	pb_ostream_t stream = pb_ostream_from_buffer(buf, sizeof(buf));
-	bool pbr = pb_encode(&stream, tkproto_TakionMessage_fields, &msg);
-	if(!pbr)
-	{
-		CHIAKI_LOGE(stream_connection->log, "StreamConnection streaminfo ack protobuf encoding failed");
-		return CHIAKI_ERR_UNKNOWN;
-	}
-
-	buf_size = stream.bytes_written;
-	return chiaki_takion_send_message_data(&stream_connection->takion, 1, 9, buf, buf_size, NULL);
+	return stream_connection_send_pb(stream_connection, &msg, buf, sizeof(buf), 1, 9, "streaminfo ack");
 }
 
 static ChiakiErrorCode stream_connection_send_disconnect(ChiakiStreamConnection *stream_connection)
@@ -1217,22 +1230,8 @@ static ChiakiErrorCode stream_connection_send_disconnect(ChiakiStreamConnection 
 	msg.disconnect_payload.reason.funcs.encode = chiaki_pb_encode_string;
 
 	uint8_t buf[26];
-	size_t buf_size;
-
-	pb_ostream_t stream = pb_ostream_from_buffer(buf, sizeof(buf));
-	bool pbr = pb_encode(&stream, tkproto_TakionMessage_fields, &msg);
-	if(!pbr)
-	{
-		CHIAKI_LOGE(stream_connection->log, "StreamConnection disconnect protobuf encoding failed");
-		return CHIAKI_ERR_UNKNOWN;
-	}
-
 	CHIAKI_LOGI(stream_connection->log, "StreamConnection sending Disconnect");
-
-	buf_size = stream.bytes_written;
-	ChiakiErrorCode err = chiaki_takion_send_message_data(&stream_connection->takion, 1, 1, buf, buf_size, NULL);
-
-	return err;
+	return stream_connection_send_pb(stream_connection, &msg, buf, sizeof(buf), 1, 1, "disconnect");
 }
 
 static void stream_connection_takion_av(ChiakiStreamConnection *stream_connection, ChiakiTakionAVPacket *packet)
@@ -1253,16 +1252,7 @@ static ChiakiErrorCode stream_connection_send_heartbeat(ChiakiStreamConnection *
 	msg.type = tkproto_TakionMessage_PayloadType_HEARTBEAT;
 
 	uint8_t buf[8];
-
-	pb_ostream_t stream = pb_ostream_from_buffer(buf, sizeof(buf));
-	bool pbr = pb_encode(&stream, tkproto_TakionMessage_fields, &msg);
-	if(!pbr)
-	{
-		CHIAKI_LOGE(stream_connection->log, "StreamConnection heartbeat protobuf encoding failed");
-		return CHIAKI_ERR_UNKNOWN;
-	}
-
-	return chiaki_takion_send_message_data(&stream_connection->takion, 1, 1, buf, stream.bytes_written, NULL);
+	return stream_connection_send_pb(stream_connection, &msg, buf, sizeof(buf), 1, 1, "heartbeat");
 }
 
 CHIAKI_EXPORT ChiakiErrorCode stream_connection_send_corrupt_frame(ChiakiStreamConnection *stream_connection, ChiakiSeqNum16 start, ChiakiSeqNum16 end)
@@ -1274,17 +1264,8 @@ CHIAKI_EXPORT ChiakiErrorCode stream_connection_send_corrupt_frame(ChiakiStreamC
 	msg.corrupt_payload.end = end;
 
 	uint8_t buf[0x10];
-
-	pb_ostream_t stream = pb_ostream_from_buffer(buf, sizeof(buf));
-	bool pbr = pb_encode(&stream, tkproto_TakionMessage_fields, &msg);
-	if(!pbr)
-	{
-		CHIAKI_LOGE(stream_connection->log, "StreamConnection heartbeat protobuf encoding failed");
-		return CHIAKI_ERR_UNKNOWN;
-	}
-
 	CHIAKI_LOGW(stream_connection->log, "StreamConnection reporting corrupt frame(s) from %u to %u", (unsigned int)start, (unsigned int)end);
-	return chiaki_takion_send_message_data(&stream_connection->takion, 1, 2, buf, stream.bytes_written, NULL);
+	return stream_connection_send_pb(stream_connection, &msg, buf, sizeof(buf), 1, 2, "corrupt frame");
 }
 
 CHIAKI_EXPORT ChiakiErrorCode stream_connection_send_idr_request(ChiakiStreamConnection *stream_connection)
@@ -1293,15 +1274,6 @@ CHIAKI_EXPORT ChiakiErrorCode stream_connection_send_idr_request(ChiakiStreamCon
 	msg.type = tkproto_TakionMessage_PayloadType_IDRREQUEST;
 
 	uint8_t buf[0x10];
-
-	pb_ostream_t stream = pb_ostream_from_buffer(buf, sizeof(buf));
-	bool pbr = pb_encode(&stream, tkproto_TakionMessage_fields, &msg);
-	if(!pbr)
-	{
-		CHIAKI_LOGE(stream_connection->log, "StreamConnection IDR request protobuf encoding failed");
-		return CHIAKI_ERR_UNKNOWN;
-	}
-
 	CHIAKI_LOGI(stream_connection->log, "StreamConnection requesting IDR frame");
-	return chiaki_takion_send_message_data(&stream_connection->takion, 1, 2, buf, stream.bytes_written, NULL);
+	return stream_connection_send_pb(stream_connection, &msg, buf, sizeof(buf), 1, 2, "IDR request");
 }

@@ -109,9 +109,9 @@ typedef struct ctrl_keyboard_text_response_t
 } CtrlKeyboardTextResponseMessage;
 
 /**
- * @return The offset of the mac of size CHIAKI_GKCRYPT_GMAC_SIZE inside a packet of type or -1 if unknown.
+ * @return RUDP 帧中 ctrl 消息数据相对 data 的偏移（取决于帧子类型）
  */
-int rudp_packet_type_data_offset(uint8_t subtype)
+static size_t rudp_packet_type_data_offset(uint8_t subtype)
 {
 	switch(subtype)
 	{
@@ -308,7 +308,10 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_ctrl_keyboard_set_text(ChiakiCtrl *ctrl, co
 	memcpy(payload + sizeof(CtrlKeyboardTextRequestMessage), text, length);
 
 	CtrlKeyboardTextRequestMessage *msg = (CtrlKeyboardTextRequestMessage *)payload;
-	msg->counter = htonl(++ctrl->keyboard_text_counter);
+	chiaki_mutex_lock(&ctrl->notif_mutex);
+	uint32_t counter = ++ctrl->keyboard_text_counter;
+	chiaki_mutex_unlock(&ctrl->notif_mutex);
+	msg->counter = htonl(counter);
 	msg->text_length1 = htonl(length);
 	msg->text_length2 = htonl(length);
 
@@ -346,11 +349,7 @@ static void ctrl_failed(ChiakiCtrl *ctrl, ChiakiQuitReason reason)
 
 static void ctrl_disconnect_tcp(ChiakiCtrl *ctrl)
 {
-	if(!CHIAKI_SOCKET_IS_INVALID(ctrl->sock))
-	{
-		CHIAKI_SOCKET_CLOSE(ctrl->sock);
-		ctrl->sock = CHIAKI_INVALID_SOCKET;
-	}
+	chiaki_socket_close_reset(&ctrl->sock);
 }
 
 static ChiakiErrorCode ctrl_connect_tcp(ChiakiCtrl *ctrl)
@@ -407,22 +406,14 @@ static ChiakiErrorCode ctrl_connect_tcp(ChiakiCtrl *ctrl)
 				CHIAKI_LOGI(session->log, "Ctrl requested to stop while connecting");
 			else
 				CHIAKI_LOGE(session->log, "Ctrl notif pipe signaled without should_stop during connect");
-			if(!CHIAKI_SOCKET_IS_INVALID(sock))
-			{
-				CHIAKI_SOCKET_CLOSE(sock);
-				sock = CHIAKI_INVALID_SOCKET;
-			}
+			chiaki_socket_close_reset(&sock);
 		}
 		else
 		{
 			CHIAKI_LOGE(session->log, "Ctrl connect failed: %s", chiaki_error_string(err));
 			ChiakiQuitReason quit_reason = err == CHIAKI_ERR_CONNECTION_REFUSED ? CHIAKI_QUIT_REASON_CTRL_CONNECTION_REFUSED : CHIAKI_QUIT_REASON_CTRL_UNKNOWN;
 			ctrl_failed(ctrl, quit_reason);
-			if(!CHIAKI_SOCKET_IS_INVALID(sock))
-			{
-				CHIAKI_SOCKET_CLOSE(sock);
-				sock = CHIAKI_INVALID_SOCKET;
-			}
+			chiaki_socket_close_reset(&sock);
 		}
 		return err;
 	}
@@ -430,6 +421,29 @@ static ChiakiErrorCode ctrl_connect_tcp(ChiakiCtrl *ctrl)
 	CHIAKI_LOGI(session->log, "Ctrl connected to %s:%d", session->connect_info.hostname, SESSION_CTRL_PORT);
 	ctrl->sock = sock;
 	return CHIAKI_ERR_SUCCESS;
+}
+
+/**
+ * 若 RUDP 帧在 offset 处携带一条完整的 ctrl 消息（8 字节头 + 负载，长度自洽），
+ * 把它追加到 recv_buf；放不下时丢弃并记录。
+ */
+static void ctrl_rudp_append_ctrl_message(ChiakiCtrl *ctrl, const RudpMessage *message, size_t offset)
+{
+	// ctrl message header is 8 bytes
+	if(message->data_size < offset + 8)
+		return;
+	// check if message is ctrl message by making sure the payload size (size of message - 8 byte header) is correct
+	uint32_t ctrl_payload_size = ntohl(*(chiaki_unaligned_uint32_t *)(message->data + offset));
+	size_t size = message->data_size - offset;
+	if(size - 8 != ctrl_payload_size)
+		return;
+	if(size > sizeof(ctrl->recv_buf) - ctrl->recv_buf_size)
+	{
+		CHIAKI_LOGE(ctrl->session->log, "Ctrl rudp message does not fit into receive buffer, dropping it");
+		return;
+	}
+	memcpy(ctrl->recv_buf + ctrl->recv_buf_size, message->data + offset, size);
+	ctrl->recv_buf_size += size;
 }
 
 static void *ctrl_thread_func(void *user)
@@ -459,15 +473,14 @@ static void *ctrl_thread_func(void *user)
 			uint32_t payload_size = *((uint32_t *)ctrl->recv_buf);
 			payload_size = ntohl(payload_size);
 
-			if(ctrl->recv_buf_size < 8 + payload_size)
+			if(payload_size > sizeof(ctrl->recv_buf) - 8)
 			{
-				if(8 + payload_size > sizeof(ctrl->recv_buf))
-				{
-					CHIAKI_LOGE(ctrl->session->log, "Ctrl buffer overflow!");
-					overflow = true;
-				}
+				CHIAKI_LOGE(ctrl->session->log, "Ctrl buffer overflow!");
+				overflow = true;
 				break;
 			}
+			if(ctrl->recv_buf_size < 8 + (size_t)payload_size)
+				break;
 
 			uint16_t msg_type = *((chiaki_unaligned_uint16_t *)(ctrl->recv_buf + 4));
 			msg_type = ntohs(msg_type);
@@ -564,7 +577,7 @@ static void *ctrl_thread_func(void *user)
 			RudpMessage message = { 0 };
 			uint16_t remote_counter = 0;
 			uint16_t ack_counter = 0;
-			err = chiaki_rudp_recv_only(ctrl->session->rudp, sizeof(ctrl->rudp_recv_buf) - ctrl->recv_buf_size, &message);
+			err = chiaki_rudp_recv_only(ctrl->session->rudp, sizeof(ctrl->recv_buf) - ctrl->recv_buf_size, &message);
 			if(err != CHIAKI_ERR_SUCCESS)
 			{
 				chiaki_rudp_message_pointers_free(&message);
@@ -609,17 +622,7 @@ static void *ctrl_thread_func(void *user)
 						chiaki_rudp_ack_packet(ctrl->session->rudp, ack_counter);
 					case 0x02:
 						chiaki_rudp_send_ack_message(ctrl->session->rudp, remote_counter);
-						int offset = rudp_packet_type_data_offset(message.subtype);
-						// ctrl message header is 8 bytes
-						if(message.data_size < (size_t)offset + 8)
-							break;
-						// check if message is ctrl message by making sure the payload size (size of message - 8 byte header is correct)
-						uint32_t ctrl_payload_size = ntohl(*(uint32_t*)(message.data + offset));
-						if((message.data_size - offset - 8) == ctrl_payload_size)
-						{
-							memcpy(ctrl->recv_buf + ctrl->recv_buf_size, message.data + offset, message.data_size - offset);
-							ctrl->recv_buf_size += message.data_size - offset;
-						}
+						ctrl_rudp_append_ctrl_message(ctrl, &message, rudp_packet_type_data_offset(message.subtype));
 						break;
 					case 0x24:
 						ack_counter = ntohs(*((chiaki_unaligned_uint16_t *)(message.data + 2)));
@@ -633,16 +636,7 @@ static void *ctrl_thread_func(void *user)
 						CHIAKI_LOGI(ctrl->session->log, "Received message of unknown type: 0x%04x", message.type);
 						// no ack counter is read from an unknown frame, so it retires none of our packets
 						chiaki_rudp_send_ack_message(ctrl->session->rudp, remote_counter);
-						int offset2 = 4;
-						// ctrl message header is 8 bytes
-						if(message.data_size < (size_t)offset2 + 8)
-							break;
-						uint32_t ctrl_payload_size2 = ntohl(*(uint32_t*)(message.data + offset2));
-						if((message.data_size - offset2 - 8) == ctrl_payload_size2)
-						{
-							memcpy(ctrl->recv_buf + ctrl->recv_buf_size, message.data + offset2, message.data_size - offset2);
-							ctrl->recv_buf_size += message.data_size - offset2;
-						}
+						ctrl_rudp_append_ctrl_message(ctrl, &message, 4);
 						break;
 				}
 				if(message.subMessage)
@@ -686,11 +680,7 @@ static void *ctrl_thread_func(void *user)
 	chiaki_mutex_unlock(&ctrl->notif_mutex);
 	if(!ctrl->session->rudp)
 	{
-		if(!CHIAKI_SOCKET_IS_INVALID(ctrl->sock))
-		{
-			CHIAKI_SOCKET_CLOSE(ctrl->sock);
-			ctrl->sock = CHIAKI_INVALID_SOCKET;
-		}
+		chiaki_socket_close_reset(&ctrl->sock);
 	}
 
 	return NULL;
@@ -1068,6 +1058,8 @@ static void ctrl_message_received_login_pin_req(ChiakiCtrl *ctrl, uint8_t *paylo
 
 static void ctrl_message_received_displaya(ChiakiCtrl *ctrl, uint8_t *payload, size_t payload_size)
 {
+	if(payload_size < 1)
+		return;
 	if(payload[0] == 0x1)
 	{
 		ctrl->cant_displaya = true;
@@ -1082,6 +1074,8 @@ static void ctrl_message_received_displaya(ChiakiCtrl *ctrl, uint8_t *payload, s
 
 static void ctrl_message_received_displayb(ChiakiCtrl *ctrl, uint8_t *payload, size_t payload_size)
 {
+	if(payload_size < 2)
+		return;
 	if(ctrl->cant_displaya == true)
 	{
 		if(!(payload[0] == 0x01 && payload[1] == 0xff) && !ctrl->cant_displayb)
@@ -1141,7 +1135,12 @@ static void ctrl_message_received_keyboard_open(ChiakiCtrl *ctrl, uint8_t *paylo
 
 	CtrlKeyboardOpenMessage *msg = (CtrlKeyboardOpenMessage *)payload;
 	msg->text_length = ntohl(msg->text_length);
-	assert(payload_size == sizeof(CtrlKeyboardOpenMessage) + msg->text_length);
+	// 发布构建中 assert 不生效，必须显式校验，否则会越界读
+	if(msg->text_length > payload_size - sizeof(CtrlKeyboardOpenMessage))
+	{
+		CHIAKI_LOGE(ctrl->session->log, "Ctrl received keyboard open message with invalid text length");
+		return;
+	}
 
 	uint8_t *buffer = msg->text_length > 0 ? malloc((size_t)msg->text_length + 1) : NULL;
 	if(buffer)
@@ -1180,7 +1179,11 @@ static void ctrl_message_received_keyboard_text_change(ChiakiCtrl *ctrl, uint8_t
 
 	CtrlKeyboardTextResponseMessage *msg = (CtrlKeyboardTextResponseMessage *)payload;
 	msg->text_length1 = ntohl(msg->text_length1);
-	assert(payload_size == sizeof(CtrlKeyboardTextResponseMessage) + msg->text_length1);
+	if(msg->text_length1 > payload_size - sizeof(CtrlKeyboardTextResponseMessage))
+	{
+		CHIAKI_LOGE(ctrl->session->log, "Ctrl received keyboard text change message with invalid text length");
+		return;
+	}
 
 	uint8_t *buffer = msg->text_length1 > 0 ? malloc((size_t)msg->text_length1 + 1) : NULL;
 	if(buffer)
@@ -1494,7 +1497,9 @@ static ChiakiErrorCode ctrl_connect(ChiakiCtrl *ctrl)
 		if(err != CHIAKI_ERR_SUCCESS)
 		{
 			CHIAKI_LOGE(session->log, "CTRL - Failed to send rudp ctrl request response ack message");
+			chiaki_mutex_lock(&session->state_mutex);
 			session->quit_reason = CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN;
+			chiaki_mutex_unlock(&session->state_mutex);
 			goto error;
 		}
 	}
@@ -1578,11 +1583,7 @@ static ChiakiErrorCode ctrl_connect(ChiakiCtrl *ctrl)
 error:
 	if(!ctrl->session->rudp)
 	{
-		if(!CHIAKI_SOCKET_IS_INVALID(ctrl->sock))
-		{
-			CHIAKI_SOCKET_CLOSE(ctrl->sock);
-			ctrl->sock = CHIAKI_INVALID_SOCKET;
-		}
+		chiaki_socket_close_reset(&ctrl->sock);
 	}
 	return err;
 }

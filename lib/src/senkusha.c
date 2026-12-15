@@ -45,7 +45,6 @@
 typedef enum {
 	STATE_IDLE,
 	STATE_TAKION_CONNECT,
-	STATE_EXPECT_STREAMINFO_ACK,
 	STATE_EXPECT_BANG,
 	STATE_EXPECT_DATA_ACK,
 	STATE_EXPECT_PROTOCOL_ACK,
@@ -90,14 +89,20 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_senkusha_init(ChiakiSenkusha *senkusha, Chi
 	senkusha->ping_tag = 0;
 	senkusha->pong_time_us = 0;
 
-	chiaki_key_state_init(&senkusha->takion.key_state);
-
 	return CHIAKI_ERR_SUCCESS;
 
 error_state_mutex:
 	chiaki_mutex_fini(&senkusha->state_mutex);
 error:
 	return err;
+}
+
+CHIAKI_EXPORT void chiaki_senkusha_stop(ChiakiSenkusha *senkusha)
+{
+	chiaki_mutex_lock(&senkusha->state_mutex);
+	senkusha->should_stop = true;
+	chiaki_cond_signal(&senkusha->state_cond);
+	chiaki_mutex_unlock(&senkusha->state_mutex);
 }
 
 CHIAKI_EXPORT void chiaki_senkusha_fini(ChiakiSenkusha *senkusha)
@@ -424,16 +429,14 @@ static ChiakiErrorCode senkusha_run_mtu_in_test(ChiakiSenkusha *senkusha, uint32
 
 			if(!senkusha->state_finished)
 			{
-				if(err == CHIAKI_ERR_TIMEOUT)
-				{
-					CHIAKI_LOGI(senkusha->log, "Senkusha MTU %u timeout", (unsigned int)cur);
-					continue;
-				}
-
 				if(senkusha->should_stop)
 					return CHIAKI_ERR_CANCELED;
+				// 超时或收到无效响应都算本次尝试失败，进入下一次重试
+				if(err == CHIAKI_ERR_TIMEOUT)
+					CHIAKI_LOGI(senkusha->log, "Senkusha MTU %u timeout", (unsigned int)cur);
 				else
 					CHIAKI_LOGE(senkusha->log, "Senkusha failed to receive MTU response");
+				continue;
 			}
 
 			CHIAKI_LOGI(senkusha->log, "Senkusha MTU %u success", (unsigned int)cur);
@@ -774,6 +777,32 @@ beach:
 	chiaki_mutex_unlock(&senkusha->state_mutex);
 }
 
+/**
+ * 把 TakionMessage 用 protobuf 编码到调用方提供的缓冲区，*written 为编码长度。
+ */
+static ChiakiErrorCode senkusha_pb_encode(ChiakiSenkusha *senkusha, const tkproto_TakionMessage *msg,
+		uint8_t *buf, size_t buf_size, size_t *written, const char *name)
+{
+	pb_ostream_t stream = pb_ostream_from_buffer(buf, buf_size);
+	if(!pb_encode(&stream, tkproto_TakionMessage_fields, msg))
+	{
+		CHIAKI_LOGE(senkusha->log, "Senkusha %s protobuf encoding failed", name);
+		return CHIAKI_ERR_UNKNOWN;
+	}
+	*written = stream.bytes_written;
+	return CHIAKI_ERR_SUCCESS;
+}
+
+static ChiakiErrorCode senkusha_send_pb(ChiakiSenkusha *senkusha, const tkproto_TakionMessage *msg,
+		uint8_t *buf, size_t buf_size, uint16_t channel, const char *name)
+{
+	size_t written;
+	ChiakiErrorCode err = senkusha_pb_encode(senkusha, msg, buf, buf_size, &written, name);
+	if(err != CHIAKI_ERR_SUCCESS)
+		return err;
+	return chiaki_takion_send_message_data(&senkusha->takion, 1, channel, buf, written, NULL);
+}
+
 static ChiakiErrorCode senkusha_set_version(ChiakiSenkusha *senkusha)
 {
 	tkproto_TakionMessage msg;
@@ -787,18 +816,7 @@ static ChiakiErrorCode senkusha_set_version(ChiakiSenkusha *senkusha)
 	msg.takion_protocol_request.supported_takion_versions.funcs.encode = chiaki_pb_encode_list;
 
 	uint8_t buf[12];
-	size_t buf_size;
-
-	pb_ostream_t stream = pb_ostream_from_buffer(buf, sizeof(buf));
-	bool pbr = pb_encode(&stream, tkproto_TakionMessage_fields, &msg);
-	if(!pbr)
-	{
-		CHIAKI_LOGE(senkusha->log, "Senkusha set version protobuf encoding failed");
-		return CHIAKI_ERR_UNKNOWN;
-	}
-	buf_size = stream.bytes_written;
-	ChiakiErrorCode err = chiaki_takion_send_message_data(&senkusha->takion, 1, 1, buf, buf_size, NULL);
-	return err;
+	return senkusha_send_pb(senkusha, &msg, buf, sizeof(buf), 1, "set version");
 }
 
 static ChiakiErrorCode senkusha_send_big(ChiakiSenkusha *senkusha)
@@ -817,20 +835,7 @@ static ChiakiErrorCode senkusha_send_big(ChiakiSenkusha *senkusha)
 	msg.big_payload.encrypted_key.funcs.encode = chiaki_pb_encode_string;
 
 	uint8_t buf[12];
-	size_t buf_size;
-
-	pb_ostream_t stream = pb_ostream_from_buffer(buf, sizeof(buf));
-	bool pbr = pb_encode(&stream, tkproto_TakionMessage_fields, &msg);
-	if(!pbr)
-	{
-		CHIAKI_LOGE(senkusha->log, "Senkusha big protobuf encoding failed");
-		return CHIAKI_ERR_UNKNOWN;
-	}
-
-	buf_size = stream.bytes_written;
-	ChiakiErrorCode err = chiaki_takion_send_message_data(&senkusha->takion, 1, 1, buf, buf_size, NULL);
-
-	return err;
+	return senkusha_send_pb(senkusha, &msg, buf, sizeof(buf), 1, "big");
 }
 
 static ChiakiErrorCode senkusha_send_disconnect(ChiakiSenkusha *senkusha)
@@ -844,20 +849,7 @@ static ChiakiErrorCode senkusha_send_disconnect(ChiakiSenkusha *senkusha)
 	msg.disconnect_payload.reason.funcs.encode = chiaki_pb_encode_string;
 
 	uint8_t buf[26];
-	size_t buf_size;
-
-	pb_ostream_t stream = pb_ostream_from_buffer(buf, sizeof(buf));
-	bool pbr = pb_encode(&stream, tkproto_TakionMessage_fields, &msg);
-	if(!pbr)
-	{
-		CHIAKI_LOGE(senkusha->log, "Senkusha disconnect protobuf encoding failed");
-		return CHIAKI_ERR_UNKNOWN;
-	}
-
-	buf_size = stream.bytes_written;
-	ChiakiErrorCode err = chiaki_takion_send_message_data(&senkusha->takion, 1, 1, buf, buf_size, NULL);
-
-	return err;
+	return senkusha_send_pb(senkusha, &msg, buf, sizeof(buf), 1, "disconnect");
 }
 
 static ChiakiErrorCode senkusha_send_echo_command(ChiakiSenkusha *senkusha, bool enable)
@@ -872,15 +864,11 @@ static ChiakiErrorCode senkusha_send_echo_command(ChiakiSenkusha *senkusha, bool
 	msg.senkusha_payload.echo_command.state = enable;
 
 	uint8_t buf[0x10];
-	pb_ostream_t stream = pb_ostream_from_buffer(buf, sizeof(buf));
-	bool pbr = pb_encode(&stream, tkproto_TakionMessage_fields, &msg);
-	if(!pbr)
-	{
-		CHIAKI_LOGE(senkusha->log, "Senkusha echo command protobuf encoding failed");
-		return CHIAKI_ERR_UNKNOWN;
-	}
-
-	return senkusha_send_data_wait_for_ack(senkusha, buf, stream.bytes_written);
+	size_t written;
+	ChiakiErrorCode err = senkusha_pb_encode(senkusha, &msg, buf, sizeof(buf), &written, "echo command");
+	if(err != CHIAKI_ERR_SUCCESS)
+		return err;
+	return senkusha_send_data_wait_for_ack(senkusha, buf, written);
 }
 
 static ChiakiErrorCode senkusha_send_mtu_command(ChiakiSenkusha *senkusha, tkproto_SenkushaMtuCommand *command)
@@ -895,15 +883,7 @@ static ChiakiErrorCode senkusha_send_mtu_command(ChiakiSenkusha *senkusha, tkpro
 	memcpy(&msg.senkusha_payload.mtu_command, command, sizeof(msg.senkusha_payload.mtu_command));
 
 	uint8_t buf[0x20];
-	pb_ostream_t stream = pb_ostream_from_buffer(buf, sizeof(buf));
-	bool pbr = pb_encode(&stream, tkproto_TakionMessage_fields, &msg);
-	if(!pbr)
-	{
-		CHIAKI_LOGE(senkusha->log, "Senkusha mtu command protobuf encoding failed");
-		return CHIAKI_ERR_UNKNOWN;
-	}
-
-	return chiaki_takion_send_message_data(&senkusha->takion, 1, 8, buf, stream.bytes_written, NULL);
+	return senkusha_send_pb(senkusha, &msg, buf, sizeof(buf), 8, "mtu command");
 }
 
 static ChiakiErrorCode senkusha_send_client_mtu_command(ChiakiSenkusha *senkusha, tkproto_SenkushaClientMtuCommand *command, bool wait_for_ack)
@@ -918,18 +898,15 @@ static ChiakiErrorCode senkusha_send_client_mtu_command(ChiakiSenkusha *senkusha
 	memcpy(&msg.senkusha_payload.client_mtu_command, command, sizeof(msg.senkusha_payload.client_mtu_command));
 
 	uint8_t buf[0x20];
-	pb_ostream_t stream = pb_ostream_from_buffer(buf, sizeof(buf));
-	bool pbr = pb_encode(&stream, tkproto_TakionMessage_fields, &msg);
-	if(!pbr)
-	{
-		CHIAKI_LOGE(senkusha->log, "Senkusha client mtu command protobuf encoding failed");
-		return CHIAKI_ERR_UNKNOWN;
-	}
+	size_t written;
+	ChiakiErrorCode err = senkusha_pb_encode(senkusha, &msg, buf, sizeof(buf), &written, "client mtu command");
+	if(err != CHIAKI_ERR_SUCCESS)
+		return err;
 
 	if(!wait_for_ack)
-		return chiaki_takion_send_message_data(&senkusha->takion, 1, 8, buf, stream.bytes_written, NULL);
+		return chiaki_takion_send_message_data(&senkusha->takion, 1, 8, buf, written, NULL);
 
-	return senkusha_send_data_wait_for_ack(senkusha, buf, stream.bytes_written);
+	return senkusha_send_data_wait_for_ack(senkusha, buf, written);
 }
 
 static ChiakiErrorCode senkusha_send_data_wait_for_ack(ChiakiSenkusha *senkusha, uint8_t *buf, size_t buf_size)
@@ -940,7 +917,7 @@ static ChiakiErrorCode senkusha_send_data_wait_for_ack(ChiakiSenkusha *senkusha,
 	ChiakiErrorCode err = chiaki_takion_send_message_data(&senkusha->takion, 1, 8, buf, buf_size, &senkusha->data_ack_seq_num_expected);
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
-		CHIAKI_LOGE(senkusha->log, "Senkusha failed to send echo command");
+		CHIAKI_LOGE(senkusha->log, "Senkusha failed to send data");
 		return err;
 	}
 

@@ -277,6 +277,11 @@ typedef struct chiaki_session_t
 
 	ChiakiStreamConnection stream_connection;
 
+	/**
+	 * senkusha 运行期间指向 session 线程栈上的实例，供 chiaki_session_stop 取消；受 state_mutex 保护
+	 */
+	struct senkusha_t *senkusha;
+
 	ChiakiControllerState controller_state;
 } ChiakiSession;
 

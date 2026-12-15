@@ -146,19 +146,19 @@ static int request_header_format(char *buf, size_t buf_size, size_t payload_size
 {
 	int cur = snprintf(buf, buf_size, request_head_fmt, request_path(target),
 			regist_local_addr, (unsigned long long)payload_size);
-	if(cur < 0 || cur >= payload_size)
+	if(cur < 0 || (size_t)cur >= buf_size)
 		return -1;
 	if(target >= CHIAKI_TARGET_PS4_9)
 	{
 		const char *rp_version_str = chiaki_rp_version_string(target);
 		size_t s = buf_size - cur;
 		int r = snprintf(buf + cur, s, request_rp_version_fmt, rp_version_str);
-		if(r < 0 || r >= s)
+		if(r < 0 || (size_t)r >= s)
 			return -1;
 		cur += r;
 	}
 	size_t tail_size = strlen(request_tail) + 1;
-	if(cur + tail_size > payload_size)
+	if((size_t)cur + tail_size > buf_size)
 		return -1;
 	memcpy(buf + cur, request_tail, tail_size);
 	cur += (int)tail_size - 1;
@@ -420,11 +420,7 @@ static void *regist_thread_func(void *user)
 fail_socket:
 	if(!psn)
 	{
-		if(!CHIAKI_SOCKET_IS_INVALID(sock))
-		{
-			CHIAKI_SOCKET_CLOSE(sock);
-			sock = CHIAKI_INVALID_SOCKET;
-		}
+		chiaki_socket_close_reset(&sock);
 	}
 fail_addrinfos:
 	if(!psn)
@@ -528,11 +524,7 @@ static ChiakiErrorCode regist_search(ChiakiRegist *regist, struct addrinfo *addr
 	}
 
 done:
-	if(!CHIAKI_SOCKET_IS_INVALID(sock))
-	{
-		CHIAKI_SOCKET_CLOSE(sock);
-		sock = CHIAKI_INVALID_SOCKET;
-	}
+	chiaki_socket_close_reset(&sock);
 	return err;
 }
 
@@ -618,20 +610,12 @@ static chiaki_socket_t regist_search_connect(ChiakiRegist *regist, struct addrin
 		break;
 
 connect_fail:
-		if(!CHIAKI_SOCKET_IS_INVALID(sock))
-		{
-			CHIAKI_SOCKET_CLOSE(sock);
-			sock = CHIAKI_INVALID_SOCKET;
-		}
+		chiaki_socket_close_reset(&sock);
 	}
 	if(!connected)
 	{
 		CHIAKI_LOGI(regist->log, "Regist connect failed: tried all addresses");
-		if(!CHIAKI_SOCKET_IS_INVALID(sock))
-		{
-			CHIAKI_SOCKET_CLOSE(sock);
-			sock = CHIAKI_INVALID_SOCKET;
-		}
+		chiaki_socket_close_reset(&sock);
 	}
 	return sock;
 }
@@ -667,11 +651,7 @@ static ChiakiErrorCode regist_request_connect(ChiakiRegist *regist, const struct
 			CHIAKI_LOGE(regist->log, "Regist connect failed: %s", chiaki_error_string(err));
 #endif
 		}
-		if(!CHIAKI_SOCKET_IS_INVALID(sock))
-		{
-			CHIAKI_SOCKET_CLOSE(sock);
-			sock = CHIAKI_INVALID_SOCKET;
-		}
+		chiaki_socket_close_reset(&sock);
 		return err;
 	}
 

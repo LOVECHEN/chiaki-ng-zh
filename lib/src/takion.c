@@ -189,11 +189,58 @@ static ChiakiErrorCode takion_recv_message_cookie_ack(ChiakiTakion *takion);
 static void takion_handle_packet_av(ChiakiTakion *takion, uint8_t base_type, uint8_t *buf, size_t buf_size);
 static ChiakiErrorCode takion_read_extra_sock_messages(ChiakiTakion *takion);
 
+/**
+ * 设置/清除 socket 的 Don't Fragment 位（各平台实现不同）。
+ * 平台不支持时（OpenBSD、macOS 11 之前）只记录警告，不视为错误。
+ */
+static ChiakiErrorCode takion_set_dontfrag(ChiakiTakion *takion, bool enable)
+{
+	bool supported = true;
+	int r = 0;
+#if defined(__APPLE__) && TARGET_OS_OSX
+	SInt32 majorVersion;
+	Gestalt(gestaltSystemVersionMajor, &majorVersion);
+	if(majorVersion < 11)
+		supported = false;
+#endif
+#if defined(_WIN32)
+	const DWORD dontfragment_val = enable ? 1 : 0;
+	r = setsockopt(takion->sock, IPPROTO_IP, IP_DONTFRAGMENT, (const CHIAKI_SOCKET_BUF_TYPE)&dontfragment_val, sizeof(dontfragment_val));
+#elif defined(__FreeBSD__) || defined(__SWITCH__) || defined(__APPLE__)
+	if(supported)
+	{
+		const int dontfrag_val = enable ? 1 : 0;
+		r = setsockopt(takion->sock, IPPROTO_IP, IP_DONTFRAG, (const CHIAKI_SOCKET_BUF_TYPE)&dontfrag_val, sizeof(dontfrag_val));
+	}
+#elif defined(IP_PMTUDISC_DO)
+	const int mtu_discover_val = enable ? IP_PMTUDISC_DO : IP_PMTUDISC_DONT;
+	r = setsockopt(takion->sock, IPPROTO_IP, IP_MTU_DISCOVER, (const CHIAKI_SOCKET_BUF_TYPE)&mtu_discover_val, sizeof(mtu_discover_val));
+#else
+	// OpenBSD 等
+	supported = false;
+#endif
+	if(!supported)
+	{
+		if(enable)
+			CHIAKI_LOGW(takion->log, "Don't fragment is not supported on this platform, MTU values may be incorrect.");
+		return CHIAKI_ERR_SUCCESS;
+	}
+	if(r < 0)
+	{
+		CHIAKI_LOGE(takion->log, "Takion failed to %s Don't Fragment Bit: " CHIAKI_SOCKET_ERROR_FMT,
+				enable ? "set" : "unset", CHIAKI_SOCKET_ERROR_VALUE);
+		return CHIAKI_ERR_NETWORK;
+	}
+	CHIAKI_LOGI(takion->log, "Takion %s Don't Fragment Bit", enable ? "enabled" : "disabled");
+	return CHIAKI_ERR_SUCCESS;
+}
+
 CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, ChiakiTakionConnectInfo *info, chiaki_socket_t *sock)
 {
 	ChiakiErrorCode ret = CHIAKI_ERR_SUCCESS;
 
 	takion->log = info->log;
+	chiaki_key_state_init(&takion->key_state);
 	takion->close_socket = info->close_socket;
 	takion->version = info->protocol_version;
 	takion->disable_audio_video = info->disable_audio_video;
@@ -243,7 +290,6 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
 	takion->enable_dualsense = info->enable_dualsense;
 
 	CHIAKI_LOGI(takion->log, "Takion connecting (version %u)", (unsigned int)info->protocol_version);
-	bool mac_dontfrag = true;
 
 	ChiakiErrorCode err = chiaki_stop_pipe_init(&takion->stop_pipe);
 	if(err != CHIAKI_ERR_SUCCESS)
@@ -272,74 +318,11 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
 			goto error_sock;
 		}
 
-#if defined(__APPLE__) && TARGET_OS_OSX
-		SInt32 majorVersion;
-		Gestalt(gestaltSystemVersionMajor, &majorVersion);
-		if(majorVersion < 11)
+		err = takion_set_dontfrag(takion, info->ip_dontfrag);
+		if(err != CHIAKI_ERR_SUCCESS)
 		{
-			mac_dontfrag = false;
-		}
-#endif
-		if(info->ip_dontfrag)
-		{
-#if defined(_WIN32)
-			const DWORD dontfragment_val = 1;
-			r = setsockopt(takion->sock, IPPROTO_IP, IP_DONTFRAGMENT, (const CHIAKI_SOCKET_BUF_TYPE)&dontfragment_val, sizeof(dontfragment_val));
-#elif defined(__FreeBSD__) || defined(__SWITCH__) || defined(__APPLE__)
-			if(mac_dontfrag)
-			{
-				const int dontfrag_val = 1;
-				r = setsockopt(takion->sock, IPPROTO_IP, IP_DONTFRAG, (const CHIAKI_SOCKET_BUF_TYPE)&dontfrag_val, sizeof(dontfrag_val));
-			}
-			else
-				CHIAKI_LOGW(takion->log, "Don't fragment is not supported on this platform, MTU values may be incorrect.");
-#elif defined(IP_PMTUDISC_DO)
-			const int mtu_discover_val = IP_PMTUDISC_DO;
-			r = setsockopt(takion->sock, IPPROTO_IP, IP_MTU_DISCOVER, (const CHIAKI_SOCKET_BUF_TYPE)&mtu_discover_val, sizeof(mtu_discover_val));
-#else
-			// macOS older than MacOS Big Sur (11) and OpenBSD
-			CHIAKI_LOGW(takion->log, "Don't fragment is not supported on this platform, MTU values may be incorrect.");
-#define NO_DONTFRAG
-#endif
-
-#ifndef NO_DONTFRAG
-			if(r < 0 && mac_dontfrag)
-			{
-				CHIAKI_LOGE(takion->log, "Takion failed to setsockopt IP_MTU_DISCOVER: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
-				ret = CHIAKI_ERR_NETWORK;
-				goto error_sock;
-			}
-			CHIAKI_LOGI(takion->log, "Takion enabled Don't Fragment Bit");
-#endif
-		}
-		else
-		{
-#if defined(_WIN32)
-			const DWORD dontfragment_val = 0;
-			r = setsockopt(takion->sock, IPPROTO_IP, IP_DONTFRAGMENT, (const CHIAKI_SOCKET_BUF_TYPE)&dontfragment_val, sizeof(dontfragment_val));
-#elif defined(__FreeBSD__) || defined(__SWITCH__) || defined(__APPLE__)
-			if(mac_dontfrag)
-			{
-				const int dontfrag_val = 0;
-				r = setsockopt(takion->sock, IPPROTO_IP, IP_DONTFRAG, (const CHIAKI_SOCKET_BUF_TYPE)&dontfrag_val, sizeof(dontfrag_val));
-			}
-#elif defined(IP_PMTUDISC_DO)
-			const int mtu_discover_val = IP_PMTUDISC_DONT;
-			r = setsockopt(takion->sock, IPPROTO_IP, IP_MTU_DISCOVER, (const CHIAKI_SOCKET_BUF_TYPE)&mtu_discover_val, sizeof(mtu_discover_val));
-#else
-			// macOS older than MacOS Big Sur (11) and OpenBSD
-#define NO_DONTFRAG
-#endif
-
-#ifndef NO_DONTFRAG
-			if(r < 0 && mac_dontfrag)
-			{
-				CHIAKI_LOGE(takion->log, "Takion failed to unset setsockopt IP_MTU_DISCOVER: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
-				ret = CHIAKI_ERR_NETWORK;
-				goto error_sock;
-			}
-			CHIAKI_LOGI(takion->log, "Takion disabled Don't Fragment Bit");
-#endif
+			ret = err;
+			goto error_sock;
 		}
 	}
 	else
@@ -359,74 +342,11 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
 			ret = CHIAKI_ERR_NETWORK;
 			goto error_sock;
 		}
-		if(info->ip_dontfrag)
+		err = takion_set_dontfrag(takion, info->ip_dontfrag);
+		if(err != CHIAKI_ERR_SUCCESS)
 		{
-#if defined(__APPLE__) && TARGET_OS_OSX
-			SInt32 majorVersion;
-			Gestalt(gestaltSystemVersionMajor, &majorVersion);
-			if(majorVersion < 11)
-			{
-				mac_dontfrag = false;
-			}
-#endif
-#if defined(_WIN32)
-			const DWORD dontfragment_val = 1;
-			r = setsockopt(takion->sock, IPPROTO_IP, IP_DONTFRAGMENT, (const CHIAKI_SOCKET_BUF_TYPE)&dontfragment_val, sizeof(dontfragment_val));
-#elif defined(__FreeBSD__) || defined(__SWITCH__) || defined(__APPLE__)
-			const int dontfrag_val = 1;
-			r = setsockopt(takion->sock, IPPROTO_IP, IP_DONTFRAG, (const CHIAKI_SOCKET_BUF_TYPE)&dontfrag_val, sizeof(dontfrag_val));
-#elif defined(IP_PMTUDISC_DO)
-			if(mac_dontfrag)
-			{
-				const int mtu_discover_val = IP_PMTUDISC_DO;
-				r = setsockopt(takion->sock, IPPROTO_IP, IP_MTU_DISCOVER, (const CHIAKI_SOCKET_BUF_TYPE)&mtu_discover_val, sizeof(mtu_discover_val));
-			}
-			else
-				CHIAKI_LOGW(takion->log, "Don't fragment is not supported on this platform, MTU values may be incorrect.");
-#else
-			// macOS older than MacOS Big Sur (11) and OpenBSD
-			CHIAKI_LOGW(takion->log, "Don't fragment is not supported on this platform, MTU values may be incorrect.");
-#define NO_DONTFRAG
-#endif
-
-#ifndef NO_DONTFRAG
-			if(r < 0 && mac_dontfrag)
-			{
-				CHIAKI_LOGE(takion->log, "Takion failed to setsockopt IP_MTU_DISCOVER: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
-				ret = CHIAKI_ERR_NETWORK;
-				goto error_sock;
-			}
-			CHIAKI_LOGI(takion->log, "Takion enabled Don't Fragment Bit");
-#endif
-		}
-		else
-		{
-#if defined(_WIN32)
-			const DWORD dontfragment_val = 0;
-			r = setsockopt(takion->sock, IPPROTO_IP, IP_DONTFRAGMENT, (const CHIAKI_SOCKET_BUF_TYPE)&dontfragment_val, sizeof(dontfragment_val));
-#elif defined(__FreeBSD__) || defined(__SWITCH__) || defined(__APPLE__)
-			if(mac_dontfrag)
-			{
-				const int dontfrag_val = 0;
-				r = setsockopt(takion->sock, IPPROTO_IP, IP_DONTFRAG, (const CHIAKI_SOCKET_BUF_TYPE)&dontfrag_val, sizeof(dontfrag_val));
-			}
-#elif defined(IP_PMTUDISC_DO)
-			const int mtu_discover_val = IP_PMTUDISC_DONT;
-			r = setsockopt(takion->sock, IPPROTO_IP, IP_MTU_DISCOVER, (const CHIAKI_SOCKET_BUF_TYPE)&mtu_discover_val, sizeof(mtu_discover_val));
-#else
-			// macOS older than MacOS Big Sur (11) and OpenBSD
-#define NO_DONTFRAG
-#endif
-
-#ifndef NO_DONTFRAG
-			if(r < 0 && mac_dontfrag)
-			{
-				CHIAKI_LOGE(takion->log, "Takion failed to unset setsockopt IP_MTU_DISCOVER: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
-				ret = CHIAKI_ERR_NETWORK;
-				goto error_sock;
-			}
-			CHIAKI_LOGI(takion->log, "Takion disabled Don't Fragment Bit");
-#endif
+			ret = err;
+			goto error_sock;
 		}
 
 		r = connect(takion->sock, info->sa, info->sa_len);
@@ -451,11 +371,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
 	return CHIAKI_ERR_SUCCESS;
 
 error_sock:
-	if(!CHIAKI_SOCKET_IS_INVALID(takion->sock))
-	{
-		CHIAKI_SOCKET_CLOSE(takion->sock);
-		takion->sock = CHIAKI_INVALID_SOCKET;
-	}
+	chiaki_socket_close_reset(&takion->sock);
 error_pipe:
 	chiaki_stop_pipe_fini(&takion->stop_pipe);
 error_send_buffer_active_mutex:
@@ -613,37 +529,44 @@ static ChiakiErrorCode takion_send_buffer_push(ChiakiTakion *takion, ChiakiSeqNu
 	return err;
 }
 
-CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_message_data(ChiakiTakion *takion, uint8_t chunk_flags, uint16_t channel, uint8_t *buf, size_t buf_size, ChiakiSeqNum32 *seq_num)
+/**
+ * 发送 DATA 消息的公共实现。普通消息的数据头为 9 字节（seq/channel/2 字节 0/1 字节 0），
+ * “cont” 消息少最后 1 字节，为 8 字节。
+ */
+static ChiakiErrorCode takion_send_message_data_impl(ChiakiTakion *takion, uint8_t chunk_flags, uint16_t channel, uint8_t *buf, size_t buf_size, ChiakiSeqNum32 *seq_num, bool cont)
 {
-	// TODO: can we make this more memory-efficient?
-	// TODO: split packet if necessary?
+	const size_t data_header_size = cont ? 8 : 9;
 
 	uint64_t key_pos;
 	ChiakiErrorCode err = chiaki_takion_crypt_advance_key_pos(takion, buf_size, &key_pos);
 	if(err != CHIAKI_ERR_SUCCESS)
 		return err;
 
-	size_t packet_size = 1 + TAKION_MESSAGE_HEADER_SIZE + 9 + buf_size;
+	size_t packet_size = 1 + TAKION_MESSAGE_HEADER_SIZE + data_header_size + buf_size;
 	uint8_t *packet_buf = malloc(packet_size);
 	if(!packet_buf)
 		return CHIAKI_ERR_MEMORY;
 	packet_buf[0] = TAKION_PACKET_TYPE_CONTROL;
 
-	takion_write_message_header(packet_buf + 1, takion->tag_remote, key_pos, TAKION_CHUNK_TYPE_DATA, chunk_flags, 9 + buf_size);
+	takion_write_message_header(packet_buf + 1, takion->tag_remote, key_pos, TAKION_CHUNK_TYPE_DATA, chunk_flags, data_header_size + buf_size);
 
 	uint8_t *msg_payload = packet_buf + 1 + TAKION_MESSAGE_HEADER_SIZE;
 
 	err = chiaki_mutex_lock(&takion->seq_num_local_mutex);
 	if(err != CHIAKI_ERR_SUCCESS)
+	{
+		free(packet_buf);
 		return err;
+	}
 	ChiakiSeqNum32 seq_num_val = takion->seq_num_local++;
 	chiaki_mutex_unlock(&takion->seq_num_local_mutex);
 
 	*((chiaki_unaligned_uint32_t *)(msg_payload + 0)) = htonl(seq_num_val);
 	*((chiaki_unaligned_uint16_t *)(msg_payload + 4)) = htons(channel);
 	*((chiaki_unaligned_uint16_t *)(msg_payload + 6)) = 0;
-	*(msg_payload + 8) = 0;
-	memcpy(msg_payload + 9, buf, buf_size);
+	if(!cont)
+		*(msg_payload + 8) = 0;
+	memcpy(msg_payload + data_header_size, buf, buf_size);
 
 	err = chiaki_takion_send(takion, packet_buf, packet_size, key_pos); // will alter packet_buf with gmac
 	if(err != CHIAKI_ERR_SUCCESS)
@@ -653,6 +576,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_message_data(ChiakiTakion *taki
 		return err;
 	}
 
+	// 发送后再放入重传缓冲（保持原有时序）；push 失败时内部已释放 packet_buf
 	err = takion_send_buffer_push(takion, seq_num_val, packet_buf, packet_size);
 	if(err != CHIAKI_ERR_SUCCESS)
 		return err;
@@ -663,53 +587,14 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_message_data(ChiakiTakion *taki
 	return err;
 }
 
+CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_message_data(ChiakiTakion *takion, uint8_t chunk_flags, uint16_t channel, uint8_t *buf, size_t buf_size, ChiakiSeqNum32 *seq_num)
+{
+	return takion_send_message_data_impl(takion, chunk_flags, channel, buf, buf_size, seq_num, false);
+}
+
 CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_message_data_cont(ChiakiTakion *takion, uint8_t chunk_flags, uint16_t channel, uint8_t *buf, size_t buf_size, ChiakiSeqNum32 *seq_num)
 {
-	// TODO: can we make this more memory-efficient?
-	// TODO: split packet if necessary?
-
-	uint64_t key_pos;
-	ChiakiErrorCode err = chiaki_takion_crypt_advance_key_pos(takion, buf_size, &key_pos);
-	if(err != CHIAKI_ERR_SUCCESS)
-		return err;
-
-	size_t packet_size = 1 + TAKION_MESSAGE_HEADER_SIZE + 8 + buf_size;
-	uint8_t *packet_buf = malloc(packet_size);
-	if(!packet_buf)
-		return CHIAKI_ERR_MEMORY;
-	packet_buf[0] = TAKION_PACKET_TYPE_CONTROL;
-
-	takion_write_message_header(packet_buf + 1, takion->tag_remote, key_pos, TAKION_CHUNK_TYPE_DATA, chunk_flags, 8 + buf_size);
-
-	uint8_t *msg_payload = packet_buf + 1 + TAKION_MESSAGE_HEADER_SIZE;
-
-	err = chiaki_mutex_lock(&takion->seq_num_local_mutex);
-	if(err != CHIAKI_ERR_SUCCESS)
-		return err;
-	ChiakiSeqNum32 seq_num_val = takion->seq_num_local++;
-	chiaki_mutex_unlock(&takion->seq_num_local_mutex);
-
-	*((chiaki_unaligned_uint32_t *)(msg_payload + 0)) = htonl(seq_num_val);
-	*((chiaki_unaligned_uint16_t *)(msg_payload + 4)) = htons(channel);
-	*((chiaki_unaligned_uint16_t *)(msg_payload + 6)) = 0;
-	memcpy(msg_payload + 8, buf, buf_size);
-
-	err = chiaki_takion_send(takion, packet_buf, packet_size, key_pos); // will alter packet_buf with gmac
-	if(err != CHIAKI_ERR_SUCCESS)
-	{
-		CHIAKI_LOGE(takion->log, "Takion failed to send data packet: %s", chiaki_error_string(err));
-		free(packet_buf);
-		return err;
-	}
-
-	err = takion_send_buffer_push(takion, seq_num_val, packet_buf, packet_size);
-	if(err != CHIAKI_ERR_SUCCESS)
-		return err;
-
-	if(seq_num)
-		*seq_num = seq_num_val;
-
-	return err;
+	return takion_send_message_data_impl(takion, chunk_flags, channel, buf, buf_size, seq_num, true);
 }
 
 static ChiakiErrorCode chiaki_takion_send_message_data_ack(ChiakiTakion *takion, uint32_t seq_num)
@@ -780,7 +665,7 @@ static ChiakiErrorCode takion_send_feedback_packet(ChiakiTakion *takion, uint8_t
 	if(err != CHIAKI_ERR_SUCCESS)
 		goto beach;
 
-	chiaki_takion_send_raw(takion, buf, buf_size);
+	err = chiaki_takion_send_raw(takion, buf, buf_size);
 
 beach:
 	chiaki_mutex_unlock(&takion->gkcrypt_local_mutex);
@@ -811,10 +696,11 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_feedback_state(ChiakiTakion *ta
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_mic_packet(ChiakiTakion *takion, uint8_t *buf, size_t buf_size, bool ps5)
 {
-	uint8_t ps5_packet = 0;
-	if(ps5)
-		ps5_packet = 1;
-	size_t payload_size = buf_size - 19 - ps5_packet;
+	size_t header_size = ps5 ? 20 : 19;
+	if(buf_size < header_size)
+		return CHIAKI_ERR_INVALID_DATA;
+	uint8_t ps5_packet = ps5 ? 1 : 0;
+	size_t payload_size = buf_size - header_size;
 
 	ChiakiErrorCode err = chiaki_mutex_lock(&takion->gkcrypt_local_mutex);
 	if(err != CHIAKI_ERR_SUCCESS)
@@ -835,7 +721,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_mic_packet(ChiakiTakion *takion
 	if(err != CHIAKI_ERR_SUCCESS)
 		goto beach;
 
-	chiaki_takion_send_raw(takion, buf, buf_size);
+	err = chiaki_takion_send_raw(takion, buf, buf_size);
 beach:
 	chiaki_mutex_unlock(&takion->gkcrypt_local_mutex);
 	return err;
@@ -844,7 +730,8 @@ beach:
 CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_feedback_history(ChiakiTakion *takion, ChiakiSeqNum16 seq_num, uint8_t event_count, uint8_t *payload, size_t payload_size)
 {
 	size_t buf_size = 0xc + payload_size;
-	uint8_t *buf = malloc(buf_size);
+	uint8_t stack_buf[0x200];
+	uint8_t *buf = buf_size <= sizeof(stack_buf) ? stack_buf : malloc(buf_size);
 	if(!buf)
 		return CHIAKI_ERR_MEMORY;
 	buf[0] = TAKION_PACKET_TYPE_FEEDBACK_HISTORY;
@@ -856,7 +743,8 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_feedback_history(ChiakiTakion *
 	*((chiaki_unaligned_uint32_t *)(buf + 8)) = 0; // gmac
 	memcpy(buf + 0xc, payload, payload_size);
 	ChiakiErrorCode err = takion_send_feedback_packet(takion, buf, buf_size);
-	free(buf);
+	if(buf != stack_buf)
+		free(buf);
 	return err;
 }
 
@@ -1237,11 +1125,7 @@ beach:
 	}
 	if(takion->close_socket)
 	{
-		if(!CHIAKI_SOCKET_IS_INVALID(takion->sock))
-		{
-			CHIAKI_SOCKET_CLOSE(takion->sock);
-			takion->sock = CHIAKI_INVALID_SOCKET;
-		}
+		chiaki_socket_close_reset(&takion->sock);
 	}
 	return NULL;
 }
@@ -1514,7 +1398,8 @@ static void takion_handle_packet_message_data_ack(ChiakiTakion *takion, uint8_t 
 		ChiakiTakionEvent event = { 0 };
 		event.type = CHIAKI_TAKION_EVENT_TYPE_DATA_ACK;
 		event.data_ack.seq_num = acked_seq_nums[i];
-		takion->cb(&event, takion->cb_user);
+		if(takion->cb)
+			takion->cb(&event, takion->cb_user);
 	}
 }
 
@@ -1652,9 +1537,10 @@ static ChiakiErrorCode takion_recv_message_cookie_ack(ChiakiTakion *takion)
 	if(err != CHIAKI_ERR_SUCCESS)
 		return err;
 
-	if(message[0xd] == TAKION_CHUNK_TYPE_INIT_ACK)
+	if(received_size > 0xd && message[0xd] == TAKION_CHUNK_TYPE_INIT_ACK)
 	{
 		CHIAKI_LOGI(takion->log, "Received second init ack, looking for cookie ack in next message");
+		received_size = sizeof(message);
 		err = takion_recv(takion, message, &received_size, TAKION_EXPECT_TIMEOUT_MS);
 		if(err != CHIAKI_ERR_SUCCESS)
 			return err;

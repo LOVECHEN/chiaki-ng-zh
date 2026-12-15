@@ -33,13 +33,6 @@ static void reset_stats(ChiakiPacketStats *stats)
 	stats->seq_received = 0;
 }
 
-CHIAKI_EXPORT void chiaki_packet_stats_reset(ChiakiPacketStats *stats)
-{
-	chiaki_mutex_lock(&stats->mutex);
-	reset_stats(stats);
-	chiaki_mutex_unlock(&stats->mutex);
-}
-
 CHIAKI_EXPORT void chiaki_packet_stats_push_generation(ChiakiPacketStats *stats, uint64_t received, uint64_t lost)
 {
 	chiaki_mutex_lock(&stats->mutex);

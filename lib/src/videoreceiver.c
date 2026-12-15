@@ -127,6 +127,9 @@ CHIAKI_EXPORT void chiaki_video_receiver_stream_info(ChiakiVideoReceiver *video_
 	if(video_receiver->profiles_count > 0)
 	{
 		CHIAKI_LOGE(video_receiver->log, "Video Receiver profiles already set");
+		// 调用方已把头的所有权转交给 receiver，这里丢弃也要释放
+		for(size_t i=0; i<profiles_count; i++)
+			free(profiles[i].header);
 		return;
 	}
 

@@ -269,10 +269,13 @@ static void discovery_service_drop_old_hosts(ChiakiDiscoveryService *service)
 
 	bool change = false;
 
-	for(size_t i=0; i<service->hosts_count; i++)
+	for(size_t i=0; i<service->hosts_count;)
 	{
 		if(service->host_discovery_infos[i].last_ping_index + service->options.host_drop_pings >= service->ping_index)
+		{
+			i++;
 			continue;
+		}
 
 		ChiakiDiscoveryHost *host = &service->hosts[i];
 		CHIAKI_LOGI(service->log, "Discovery Service: Host with id %s is no longer available", host->host_id ? host->host_id : "");
@@ -292,9 +295,8 @@ static void discovery_service_drop_old_hosts(ChiakiDiscoveryService *service)
 					sizeof(ChiakiDiscoveryHost) * (service->hosts_count - i - 1));
 		}
 
+		// 删除后后续元素前移，i 不递增，下一轮检查新挪到 i 的元素
 		change = true;
-		if(i > 0)
-			i--;
 		service->hosts_count--;
 	}
 

@@ -54,7 +54,6 @@ typedef struct chiaki_ctrl_t
 	__attribute__((aligned(__alignof__(uint32_t))))
 #endif
 	uint8_t recv_buf[512];
-	uint8_t rudp_recv_buf[520];
 
 	size_t recv_buf_size;
 	uint64_t crypt_counter_local;

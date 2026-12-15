@@ -239,8 +239,8 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_session_init(ChiakiSession *session, Chiaki
 		int r = getaddrinfo(connect_info->host, NULL, &hints, &session->connect_info.host_addrinfos);
 		if(r != 0)
 		{
-			chiaki_session_fini(session);
-			return CHIAKI_ERR_PARSE_ADDR;
+			err = CHIAKI_ERR_PARSE_ADDR;
+			goto error_stream_connection;
 		}
 		memcpy(session->connect_info.regist_key, connect_info->regist_key, sizeof(session->connect_info.regist_key));
 		memcpy(session->connect_info.morning, connect_info->morning, sizeof(session->connect_info.morning));
@@ -267,6 +267,8 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_session_init(ChiakiSession *session, Chiaki
 
 	return CHIAKI_ERR_SUCCESS;
 
+error_stream_connection:
+	chiaki_stream_connection_fini(&session->stream_connection);
 error_ctrl:
 	chiaki_ctrl_fini(&session->ctrl);
 error_stop_pipe:
@@ -299,7 +301,8 @@ CHIAKI_EXPORT void chiaki_session_fini(ChiakiSession *session)
 	chiaki_stop_pipe_fini(&session->stop_pipe);
 	chiaki_cond_fini(&session->state_cond);
 	chiaki_mutex_fini(&session->state_mutex);
-	freeaddrinfo(session->connect_info.host_addrinfos);
+	if(session->connect_info.host_addrinfos)
+		freeaddrinfo(session->connect_info.host_addrinfos);
 }
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_session_start(ChiakiSession *session)
@@ -321,6 +324,8 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_session_stop(ChiakiSession *session)
 	chiaki_cond_signal(&session->state_cond);
 
 	chiaki_stream_connection_stop(&session->stream_connection);
+	if(session->senkusha)
+		chiaki_senkusha_stop(session->senkusha);
 
 	chiaki_mutex_unlock(&session->state_mutex);
 	return CHIAKI_ERR_SUCCESS;
@@ -454,7 +459,8 @@ static void *session_thread_func(void *arg)
 		if(!session->rudp)
 		{
 			CHIAKI_LOGE(session->log, "Initializing rudp failed");
-			CHECK_STOP(quit);
+			session->quit_reason = CHIAKI_QUIT_REASON_CTRL_CONNECT_FAILED;
+			QUIT(quit);
 		}
 	}
 	// PSN Connection
@@ -472,11 +478,23 @@ static void *session_thread_func(void *arg)
 		memcpy(info.psn_account_id, session->connect_info.psn_account_id, CHIAKI_PSN_ACCOUNT_ID_SIZE);
 		info.rudp = session->rudp;
 		info.target = session->connect_info.ps5 ? CHIAKI_TARGET_PS5_1 : CHIAKI_TARGET_PS4_10;
-		chiaki_regist_start(&regist, session->log, &info, regist_cb, session);
+		ChiakiErrorCode regist_err = chiaki_regist_start(&regist, session->log, &info, regist_cb, session);
+		if(regist_err != CHIAKI_ERR_SUCCESS)
+		{
+			CHIAKI_LOGE(session->log, "Failed to start PSN regist");
+			session->quit_reason = CHIAKI_QUIT_REASON_PSN_REGIST_FAILED;
+			QUIT(quit);
+		}
 		chiaki_cond_timedwait_pred(&session->state_cond, &session->state_mutex, 10000, session_check_state_pred_regist, session);
 		chiaki_regist_stop(&regist);
 		chiaki_regist_fini(&regist);
 		CHECK_STOP(quit);
+		if(!session->psn_regist_succeeded)
+		{
+			CHIAKI_LOGE(session->log, "PSN regist timed out");
+			session->quit_reason = CHIAKI_QUIT_REASON_PSN_REGIST_FAILED;
+			QUIT(quit);
+		}
 	}
 	if(session->auto_regist)
 	{
@@ -568,11 +586,13 @@ static void *session_thread_func(void *arg)
 	chiaki_socket_t *data_sock = NULL;
 	if(session->rudp)
 	{
-		ChiakiErrorCode err = holepunch_session_create_offer(session->holepunch_session);
+		err = holepunch_session_create_offer(session->holepunch_session);
 		if (err != CHIAKI_ERR_SUCCESS)
 		{
 			CHIAKI_LOGE(session->log, "!! Failed to create offer msg for data connection");
 			CHECK_STOP(quit_ctrl);
+			session->quit_reason = CHIAKI_QUIT_REASON_STREAM_CONNECTION_UNKNOWN;
+			QUIT(quit_ctrl);
 		}
 		CHIAKI_LOGI(session->log, "Punching hole for data connection");
 		ChiakiEvent event_start = { 0 };
@@ -623,7 +643,18 @@ ctrl_failed:
 	if(err != CHIAKI_ERR_SUCCESS)
 		QUIT(quit_ctrl);
 
+	// session 线程此处持有 state_mutex。运行 senkusha 期间释放它（与 cond 等待同理），
+	// 这样 chiaki_session_stop 不会被阻塞，并能通过 session->senkusha 取消测速
+	session->senkusha = &senkusha;
+	bool stop_before_senkusha = session->should_stop;
+	chiaki_mutex_unlock(&session->state_mutex);
+	if(stop_before_senkusha)
+		chiaki_senkusha_stop(&senkusha);
+
 	err = chiaki_senkusha_run(&senkusha, &session->mtu_in, &session->mtu_out, &session->rtt_us, data_sock);
+
+	chiaki_mutex_lock(&session->state_mutex);
+	session->senkusha = NULL;
 	chiaki_senkusha_fini(&senkusha);
 	CHECK_STOP(quit_ctrl);
 	if(session->ctrl_failed)
@@ -684,11 +715,12 @@ ctrl_failed:
 	if(err == CHIAKI_ERR_DISCONNECTED)
 	{
 		CHIAKI_LOGE(session->log, "Remote disconnected from StreamConnection");
-		if(!strcmp(session->stream_connection.remote_disconnect_reason, "Server shutting down"))
+		const char *reason = session->stream_connection.remote_disconnect_reason;
+		if(reason && !strcmp(reason, "Server shutting down"))
 			session->quit_reason = CHIAKI_QUIT_REASON_STREAM_CONNECTION_REMOTE_SHUTDOWN;
 		else
 			session->quit_reason = CHIAKI_QUIT_REASON_STREAM_CONNECTION_REMOTE_DISCONNECTED;
-		session->quit_reason_str = strdup(session->stream_connection.remote_disconnect_reason);
+		session->quit_reason_str = reason ? strdup(reason) : NULL;
 	}
 	else if(err != CHIAKI_ERR_SUCCESS && err != CHIAKI_ERR_CANCELED)
 	{
@@ -709,7 +741,7 @@ quit_ctrl:
 	chiaki_ctrl_join(&session->ctrl);
 	CHIAKI_LOGI(session->log, "Ctrl stopped");
 
-	ChiakiEvent quit_event;
+	ChiakiEvent quit_event = { 0 };
 quit:
 
 	CHIAKI_LOGI(session->log, "Session has quit");
@@ -843,11 +875,7 @@ static ChiakiErrorCode session_thread_request_session(ChiakiSession *session, Ch
 			{
 				CHIAKI_LOGI(session->log, "Session stopped while connecting for session request");
 				session->quit_reason = CHIAKI_QUIT_REASON_STOPPED;
-				if(!CHIAKI_SOCKET_IS_INVALID(session_sock))
-				{
-					CHIAKI_SOCKET_CLOSE(session_sock);
-					session_sock = CHIAKI_INVALID_SOCKET;
-				}
+				chiaki_socket_close_reset(&session_sock);
 				free(sa);
 				break;
 			}
@@ -858,11 +886,7 @@ static ChiakiErrorCode session_thread_request_session(ChiakiSession *session, Ch
 					session->quit_reason = CHIAKI_QUIT_REASON_SESSION_REQUEST_CONNECTION_REFUSED;
 				else
 					session->quit_reason = CHIAKI_QUIT_REASON_NONE;
-				if(!CHIAKI_SOCKET_IS_INVALID(session_sock))
-				{
-					CHIAKI_SOCKET_CLOSE(session_sock);
-					session_sock = CHIAKI_INVALID_SOCKET;
-				}
+				chiaki_socket_close_reset(&session_sock);
 				free(sa);
 				continue;
 			}
@@ -914,11 +938,7 @@ static ChiakiErrorCode session_thread_request_session(ChiakiSession *session, Ch
 	ChiakiErrorCode err = format_hex(regist_key_hex, sizeof(regist_key_hex), (uint8_t *)session->connect_info.regist_key, regist_key_len);
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
-		if(!CHIAKI_SOCKET_IS_INVALID(session_sock))
-		{
-			CHIAKI_SOCKET_CLOSE(session_sock);
-			session_sock = CHIAKI_INVALID_SOCKET;
-		}
+		chiaki_socket_close_reset(&session_sock);
 		session->quit_reason = CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN;
 		return CHIAKI_ERR_UNKNOWN;
 	}
@@ -942,11 +962,7 @@ static ChiakiErrorCode session_thread_request_session(ChiakiSession *session, Ch
 			path, session->connect_info.hostname, port, regist_key_hex, rp_version_str);
 	if(request_len < 0 || request_len >= sizeof(send_buf))
 	{
-		if(!CHIAKI_SOCKET_IS_INVALID(session_sock))
-		{
-			CHIAKI_SOCKET_CLOSE(session_sock);
-			session_sock = CHIAKI_INVALID_SOCKET;
-		}
+		chiaki_socket_close_reset(&session_sock);
 		session->quit_reason = CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN;
 		return CHIAKI_ERR_UNKNOWN;
 	}
@@ -965,11 +981,7 @@ static ChiakiErrorCode session_thread_request_session(ChiakiSession *session, Ch
 				CHIAKI_LOGI(session->log, "Session stopped while sending session request");
 			else
 				CHIAKI_LOGE(session->log, "Failed to send session request");
-			if(!CHIAKI_SOCKET_IS_INVALID(session_sock))
-			{
-				CHIAKI_SOCKET_CLOSE(session_sock);
-				session_sock = CHIAKI_INVALID_SOCKET;
-			}
+			chiaki_socket_close_reset(&session_sock);
 			session->quit_reason = err == CHIAKI_ERR_CANCELED
 				? CHIAKI_QUIT_REASON_STOPPED
 				: CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN;
@@ -997,11 +1009,7 @@ static ChiakiErrorCode session_thread_request_session(ChiakiSession *session, Ch
 			CHIAKI_LOGE(session->log, "Failed to receive session request response");
 			session->quit_reason = CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN;
 		}
-		if(!CHIAKI_SOCKET_IS_INVALID(session_sock))
-		{
-			CHIAKI_SOCKET_CLOSE(session_sock);
-			session_sock = CHIAKI_INVALID_SOCKET;
-		}
+		chiaki_socket_close_reset(&session_sock);
 		return CHIAKI_ERR_NETWORK;
 	}
 	if(session->rudp)
@@ -1021,11 +1029,7 @@ static ChiakiErrorCode session_thread_request_session(ChiakiSession *session, Ch
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
 		CHIAKI_LOGE(session->log, "Failed to parse session request response");
-		if(!CHIAKI_SOCKET_IS_INVALID(session_sock))
-		{
-			CHIAKI_SOCKET_CLOSE(session_sock);
-			session_sock = CHIAKI_INVALID_SOCKET;
-		}
+		chiaki_socket_close_reset(&session_sock);
 		session_sock = CHIAKI_INVALID_SOCKET;
 		session->quit_reason = CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN;
 		return CHIAKI_ERR_NETWORK;
@@ -1093,11 +1097,7 @@ static ChiakiErrorCode session_thread_request_session(ChiakiSession *session, Ch
 	chiaki_http_response_fini(&http_response);
 	if(!session->rudp)
 	{
-		if(!CHIAKI_SOCKET_IS_INVALID(session_sock))
-		{
-			CHIAKI_SOCKET_CLOSE(session_sock);
-			session_sock = CHIAKI_INVALID_SOCKET;
-		}
+		chiaki_socket_close_reset(&session_sock);
 	}
 	return r;
 }

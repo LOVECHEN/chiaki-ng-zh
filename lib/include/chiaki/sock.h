@@ -36,6 +36,18 @@ typedef int chiaki_socket_t;
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_socket_set_nonblock(chiaki_socket_t sock, bool nonblock);
 
+/**
+ * 关闭有效的 socket 并把它置为无效值，可重复调用
+ */
+static inline void chiaki_socket_close_reset(chiaki_socket_t *sock)
+{
+	if(!CHIAKI_SOCKET_IS_INVALID(*sock))
+	{
+		CHIAKI_SOCKET_CLOSE(*sock);
+		*sock = CHIAKI_INVALID_SOCKET;
+	}
+}
+
 #ifdef __cplusplus
 }
 #endif

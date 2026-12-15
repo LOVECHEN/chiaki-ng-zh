@@ -509,15 +509,10 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_bool_pred_cond_unlock(ChiakiBoolPredCond *c
 	return chiaki_mutex_unlock(&cond->mutex);
 }
 
-bool bool_pred_cond_check_pred(void *user)
+static bool bool_pred_cond_check_pred(void *user)
 {
 	ChiakiBoolPredCond *bool_pred_cond = user;
 	return bool_pred_cond->pred;
-}
-
-CHIAKI_EXPORT ChiakiErrorCode chiaki_bool_pred_cond_wait(ChiakiBoolPredCond *cond)
-{
-	return chiaki_cond_wait_pred(&cond->cond, &cond->mutex, bool_pred_cond_check_pred, cond);
 }
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_bool_pred_cond_timedwait(ChiakiBoolPredCond *cond, uint64_t timeout_ms)
@@ -538,19 +533,4 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_bool_pred_cond_signal(ChiakiBoolPredCond *c
 		return err;
 
 	return chiaki_cond_signal(&cond->cond);
-}
-
-CHIAKI_EXPORT ChiakiErrorCode chiaki_bool_pred_cond_broadcast(ChiakiBoolPredCond *cond)
-{
-	ChiakiErrorCode err = chiaki_bool_pred_cond_lock(cond);
-	if(err != CHIAKI_ERR_SUCCESS)
-		return err;
-
-	cond->pred = true;
-
-	err = chiaki_bool_pred_cond_unlock(cond);
-	if(err != CHIAKI_ERR_SUCCESS)
-		return err;
-
-	return chiaki_cond_broadcast(&cond->cond);
 }

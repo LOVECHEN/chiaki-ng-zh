@@ -44,6 +44,9 @@ typedef struct chiaki_gkcrypt_t {
 	uint8_t key_gmac_base[CHIAKI_GKCRYPT_BLOCK_SIZE];
 	uint8_t key_gmac_current[CHIAKI_GKCRYPT_BLOCK_SIZE];
 	uint64_t key_gmac_index_current;
+	// OpenSSL 路径下缓存的 AES-GCM 上下文（EVP_CIPHER_CTX *，init 创建、fini 释放）；
+	// 与 key_gmac_current 一样，同一个 gkcrypt 的 gmac 调用须由调用方串行化
+	void *gmac_ctx;
 	ChiakiLog *log;
 } ChiakiGKCrypt;
 

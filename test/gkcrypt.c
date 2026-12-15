@@ -4,6 +4,9 @@
 
 #include <chiaki/ecdh.h>
 #include <chiaki/gkcrypt.h>
+#include <chiaki/session.h>
+
+#include "test_log.h"
 
 static MunitResult test_ecdh(const MunitParameter params[], void *user)
 {
@@ -230,6 +233,29 @@ static MunitResult test_gmac(const MunitParameter params[], void *user)
 		return MUNIT_ERROR;
 
 	munit_assert_memory_equal(sizeof(gmac), gmac, gmac_expected_high);
+
+	// 经 init 创建的实例会复用缓存的 GCM 上下文：交替计算多次，结果必须与上面一致
+	static const uint8_t handshake_key[CHIAKI_HANDSHAKE_KEY_SIZE] = { 0 };
+	static const uint8_t ecdh_secret[CHIAKI_ECDH_SECRET_SIZE] = { 0 };
+	err = chiaki_gkcrypt_init(&gkcrypt, get_test_log(), 0, 2, handshake_key, ecdh_secret);
+	if(err != CHIAKI_ERR_SUCCESS)
+		return MUNIT_ERROR;
+	for(int i = 0; i < 4; i++)
+	{
+		bool high = i % 2;
+		memset(gkcrypt.key_gmac_base, 0, sizeof(gkcrypt.key_gmac_base));
+		memcpy(gkcrypt.key_gmac_current, gkcrypt_key, sizeof(gkcrypt.key_gmac_current));
+		memcpy(gkcrypt.iv, gkcrypt_iv, sizeof(gkcrypt.iv));
+		gkcrypt.key_gmac_index_current = 0;
+		err = chiaki_gkcrypt_gmac(&gkcrypt, high ? key_pos_high : key_pos, buf, sizeof(buf), gmac);
+		if(err != CHIAKI_ERR_SUCCESS)
+		{
+			chiaki_gkcrypt_fini(&gkcrypt);
+			return MUNIT_ERROR;
+		}
+		munit_assert_memory_equal(sizeof(gmac), gmac, high ? gmac_expected_high : gmac_expected);
+	}
+	chiaki_gkcrypt_fini(&gkcrypt);
 
 	return MUNIT_OK;
 }

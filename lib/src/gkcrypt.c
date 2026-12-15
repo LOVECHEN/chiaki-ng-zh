@@ -21,6 +21,23 @@
 
 #define KEY_BUF_CHUNK_SIZE 0x1000
 
+#ifndef CHIAKI_LIB_ENABLE_MBEDTLS
+// 创建 AES-128-GCM 加密上下文并设置 IV 长度；之后每次只需重设 key/iv
+static EVP_CIPHER_CTX *gkcrypt_gmac_ctx_new(void)
+{
+	EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+	if(!ctx)
+		return NULL;
+	if(!EVP_CipherInit_ex(ctx, EVP_aes_128_gcm(), NULL, NULL, NULL, 1)
+		|| !EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, CHIAKI_GKCRYPT_BLOCK_SIZE, NULL))
+	{
+		EVP_CIPHER_CTX_free(ctx);
+		return NULL;
+	}
+	return ctx;
+}
+#endif
+
 static ChiakiErrorCode gkcrypt_gen_key_iv(ChiakiGKCrypt *gkcrypt, uint8_t index, const uint8_t *handshake_key, const uint8_t *ecdh_secret);
 
 static void *gkcrypt_thread_func(void *user);
@@ -36,6 +53,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_gkcrypt_init(ChiakiGKCrypt *gkcrypt, Chiaki
 	gkcrypt->key_buf_start_offset = 0;
 	gkcrypt->last_key_pos = 0;
 	gkcrypt->key_buf_thread_stop = false;
+	gkcrypt->gmac_ctx = NULL;
 
 	ChiakiErrorCode err;
 	if(gkcrypt->key_buf_size)
@@ -70,17 +88,31 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_gkcrypt_init(ChiakiGKCrypt *gkcrypt, Chiaki
 	gkcrypt->key_gmac_index_current = 0;
 	memcpy(gkcrypt->key_gmac_current, gkcrypt->key_gmac_base, sizeof(gkcrypt->key_gmac_current));
 
+#ifndef CHIAKI_LIB_ENABLE_MBEDTLS
+	gkcrypt->gmac_ctx = gkcrypt_gmac_ctx_new();
+	if(!gkcrypt->gmac_ctx)
+	{
+		err = CHIAKI_ERR_MEMORY;
+		goto error_key_buf_cond;
+	}
+#endif
+
 	if(gkcrypt->key_buf)
 	{
 		err = chiaki_thread_create(&gkcrypt->key_buf_thread, gkcrypt_thread_func, gkcrypt);
 		if(err != CHIAKI_ERR_SUCCESS)
-			goto error_key_buf_cond;
+			goto error_gmac_ctx;
 
 		chiaki_thread_set_name(&gkcrypt->key_buf_thread, "Chiaki GKCrypt");
 	}
 
 	return CHIAKI_ERR_SUCCESS;
 
+error_gmac_ctx:
+#ifndef CHIAKI_LIB_ENABLE_MBEDTLS
+	EVP_CIPHER_CTX_free(gkcrypt->gmac_ctx);
+	gkcrypt->gmac_ctx = NULL;
+#endif
 error_key_buf_cond:
 	if(gkcrypt->key_buf)
 		chiaki_cond_fini(&gkcrypt->key_buf_cond);
@@ -106,6 +138,10 @@ CHIAKI_EXPORT void chiaki_gkcrypt_fini(ChiakiGKCrypt *gkcrypt)
 		chiaki_mutex_fini(&gkcrypt->key_buf_mutex);
 		chiaki_aligned_free(gkcrypt->key_buf);
 	}
+#ifndef CHIAKI_LIB_ENABLE_MBEDTLS
+	EVP_CIPHER_CTX_free(gkcrypt->gmac_ctx);
+	gkcrypt->gmac_ctx = NULL;
+#endif
 }
 
 static ChiakiErrorCode gkcrypt_gen_key_iv(ChiakiGKCrypt *gkcrypt, uint8_t index, const uint8_t *handshake_key, const uint8_t *ecdh_secret)
@@ -407,55 +443,25 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_gkcrypt_gmac(ChiakiGKCrypt *gkcrypt, uint64
 
 	return CHIAKI_ERR_SUCCESS;
 #else
-	ChiakiErrorCode ret = CHIAKI_ERR_SUCCESS;
-
-	EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+	// 复用 init 时创建的上下文，只重设 key/iv；未经 init 的实例（如单测直接构造）退回临时上下文
+	EVP_CIPHER_CTX *ctx = gkcrypt->gmac_ctx;
+	EVP_CIPHER_CTX *tmp_ctx = NULL;
 	if(!ctx)
 	{
-		ret = CHIAKI_ERR_MEMORY;
-		goto fail;
+		ctx = tmp_ctx = gkcrypt_gmac_ctx_new();
+		if(!ctx)
+			return CHIAKI_ERR_MEMORY;
 	}
 
-	if(!EVP_CipherInit_ex(ctx, EVP_aes_128_gcm(), NULL, NULL, NULL, 1))
-	{
-		ret = CHIAKI_ERR_UNKNOWN;
-		goto fail_cipher;
-	}
-
-	if(!EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, CHIAKI_GKCRYPT_BLOCK_SIZE, NULL))
-	{
-		ret = CHIAKI_ERR_UNKNOWN;
-		goto fail_cipher;
-	}
-
-	if(!EVP_CipherInit_ex(ctx, NULL, NULL, gmac_key, iv, 1))
-	{
-		ret = CHIAKI_ERR_UNKNOWN;
-		goto fail_cipher;
-	}
-
+	ChiakiErrorCode ret = CHIAKI_ERR_UNKNOWN;
 	int len;
-	if(!EVP_EncryptUpdate(ctx, NULL, &len, buf, (int)buf_size))
-	{
-		ret = CHIAKI_ERR_UNKNOWN;
-		goto fail_cipher;
-	}
+	if(EVP_CipherInit_ex(ctx, NULL, NULL, gmac_key, iv, 1)
+		&& EVP_EncryptUpdate(ctx, NULL, &len, buf, (int)buf_size)
+		&& EVP_EncryptFinal_ex(ctx, NULL, &len)
+		&& EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, CHIAKI_GKCRYPT_GMAC_SIZE, gmac_out))
+		ret = CHIAKI_ERR_SUCCESS;
 
-	if(!EVP_EncryptFinal_ex(ctx, NULL, &len))
-	{
-		ret = CHIAKI_ERR_UNKNOWN;
-		goto fail_cipher;
-	}
-
-	if(!EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, CHIAKI_GKCRYPT_GMAC_SIZE, gmac_out))
-	{
-		ret = CHIAKI_ERR_UNKNOWN;
-		goto fail_cipher;
-	}
-
-fail_cipher:
-	EVP_CIPHER_CTX_free(ctx);
-fail:
+	EVP_CIPHER_CTX_free(tmp_ctx);
 	return ret;
 #endif
 }

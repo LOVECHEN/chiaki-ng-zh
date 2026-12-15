@@ -338,21 +338,19 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_gkcrypt_decrypt(ChiakiGKCrypt *gkcrypt, uin
 	uint64_t padding_pre = key_pos % CHIAKI_GKCRYPT_BLOCK_SIZE;
 	size_t full_size = ((padding_pre + buf_size + CHIAKI_GKCRYPT_BLOCK_SIZE - 1) / CHIAKI_GKCRYPT_BLOCK_SIZE) * CHIAKI_GKCRYPT_BLOCK_SIZE;
 
-	uint8_t *key_stream = malloc(full_size);
+	// 热路径：常规包（≤ MTU）用栈缓冲区，避免每个包都 malloc/free
+	uint8_t stack_key_stream[2048];
+	uint8_t *key_stream = full_size <= sizeof(stack_key_stream) ? stack_key_stream : malloc(full_size);
 	if(!key_stream)
 		return CHIAKI_ERR_MEMORY;
 
 	ChiakiErrorCode err = chiaki_gkcrypt_get_key_stream(gkcrypt, key_pos - padding_pre, key_stream, full_size);
-	if(err != CHIAKI_ERR_SUCCESS)
-	{
+	if(err == CHIAKI_ERR_SUCCESS)
+		xor_bytes(buf, key_stream + padding_pre, buf_size);
+
+	if(key_stream != stack_key_stream)
 		free(key_stream);
-		return err;
-	}
-
-	xor_bytes(buf, key_stream + padding_pre, buf_size);
-	free(key_stream);
-
-	return CHIAKI_ERR_SUCCESS;
+	return err;
 }
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_gkcrypt_gmac(ChiakiGKCrypt *gkcrypt, uint64_t key_pos, const uint8_t *buf, size_t buf_size, uint8_t *gmac_out)

@@ -2990,56 +2990,6 @@ This enables:
             <translation>PS5</translation>
         </message>
         <message>
-            <location line="+22" />
-            <source />
-            <translation type="unfinished" />
-        </message>
-        <message>
-            <location line="+0" />
-            <source />
-            <translation type="unfinished" />
-        </message>
-        <message>
-            <location line="+5" />
-            <source />
-            <translation type="unfinished" />
-        </message>
-        <message>
-            <location line="+0" />
-            <source />
-            <translation type="unfinished" />
-        </message>
-        <message>
-            <location line="+5" />
-            <source />
-            <translation type="unfinished" />
-        </message>
-        <message>
-            <location line="+0" />
-            <source />
-            <translation type="unfinished" />
-        </message>
-        <message>
-            <location line="+5" />
-            <source />
-            <translation type="unfinished" />
-        </message>
-        <message>
-            <location line="+0" />
-            <source />
-            <translation type="unfinished" />
-        </message>
-        <message>
-            <location line="+5" />
-            <source />
-            <translation type="unfinished" />
-        </message>
-        <message>
-            <location line="+0" />
-            <source />
-            <translation type="unfinished" />
-        </message>
-        <message>
             <location line="+5" />
             <source>Local</source>
             <translation>本地</translation>

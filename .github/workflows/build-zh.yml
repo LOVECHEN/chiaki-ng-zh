@@ -49,6 +49,42 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  unit-tests-sanitizers:
+    name: Unit tests (ASan + UBSan)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config \
+            protobuf-compiler python3-protobuf libopus-dev libssl-dev libjson-c-dev \
+            libminiupnpc-dev libevent-dev libavcodec-dev libavformat-dev libavutil-dev libspeexdsp-dev
+
+      - name: Configure (lib + tests only, sanitizers)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DCHIAKI_ENABLE_GUI=OFF -DCHIAKI_ENABLE_CLI=OFF -DCHIAKI_ENABLE_TESTS=ON \
+            -DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF -DCHIAKI_ENABLE_SETSU=OFF \
+            -DCHIAKI_ENABLE_FFMPEG_DECODER=ON \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build
+        run: cmake --build build --target chiaki-unit
+
+      - name: Run unit tests
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: build/test/chiaki-unit
+
   build-windows_x64-msys2:
     needs: translations
     name: Build windows msys2 version

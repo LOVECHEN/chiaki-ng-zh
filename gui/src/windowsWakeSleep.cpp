@@ -5,10 +5,16 @@ extern "C" {
 }
 #pragma comment(lib, "powrprof.lib")
 
-static ULONG MySleepCallBack(PVOID windowsWakeSleep, ULONG messageType, PVOID Setting)
+#ifndef DEVICE_NOTIFY_CALLBACK
+#define DEVICE_NOTIFY_CALLBACK 2
+#endif
+
+static ULONG CALLBACK MySleepCallBack(PVOID windowsWakeSleep, ULONG messageType, PVOID Setting)
 {
-    
+    Q_UNUSED(Setting);
     WindowsWakeSleep *windows_wake_sleep = reinterpret_cast<WindowsWakeSleep *>(windowsWakeSleep);
+    if (!windows_wake_sleep)
+        return 0;
     switch (messageType)
     {
         case PBT_APMSUSPEND:
@@ -16,6 +22,7 @@ static ULONG MySleepCallBack(PVOID windowsWakeSleep, ULONG messageType, PVOID Se
                 Perform needed actions before system goes to sleep
             */
             windows_wake_sleep->aboutToSleep();
+            break;
 
         case PBT_APMRESUMESUSPEND:
 
@@ -44,32 +51,12 @@ WindowsWakeSleep::WindowsWakeSleep(QObject *parent)
     : QObject(parent)
     , wake_state(WindowsWakeState::Awake)
 {
-#ifndef DEVICE_NOTIFY_CALLBACK
-#define DEVICE_NOTIFY_CALLBACK 2
-#endif
-#ifndef DEVICE_NOTIFY_CALLBACK_ROUTINE
-    typedef
-    ULONG
-    CALLBACK
-    DEVICE_NOTIFY_CALLBACK_ROUTINE (
-        _In_opt_ PVOID Context,
-        _In_ ULONG Type,
-        _In_ PVOID Setting
-        );
-    typedef DEVICE_NOTIFY_CALLBACK_ROUTINE* PDEVICE_NOTIFY_CALLBACK_ROUTINE;
-#endif
-#ifndef _DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS
-    typedef struct _DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
-        PDEVICE_NOTIFY_CALLBACK_ROUTINE Callback;
-        PVOID Context;
-    } DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, *PDEVICE_NOTIFY_SUBSCRIBE_PARAMETERS;
-#endif
-    static DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS sleepCallback = {
-        MySleepCallBack,
-        this
-    };
+    // 每个实例各自持有订阅参数：注册期间该结构体必须保持存活，且 Context 必须指向当前实例
+    // （旧实现用 static，只在首次构造时初始化，重建对象后回调拿到的是已释放的旧 this）。
+    power_notify_params.callback = MySleepCallBack;
+    power_notify_params.context = this;
     // register to receive system sleep notifications
-    hPowerNotify = RegisterSuspendResumeNotification(&sleepCallback, DEVICE_NOTIFY_CALLBACK);
+    hPowerNotify = RegisterSuspendResumeNotification(&power_notify_params, DEVICE_NOTIFY_CALLBACK);
     if (hPowerNotify == NULL)
     {
         qCCritical(chiakiGui) << "Failed to register for system sleep notifications with error:" << GetLastError();
@@ -79,7 +66,11 @@ WindowsWakeSleep::WindowsWakeSleep(QObject *parent)
 WindowsWakeSleep::~WindowsWakeSleep()
 {
     // unregister for system sleep notifications
-    UnregisterSuspendResumeNotification(hPowerNotify);
+    if (hPowerNotify)
+    {
+        UnregisterSuspendResumeNotification(hPowerNotify);
+        hPowerNotify = NULL;
+    }
 }
 
 void WindowsWakeSleep::setWakeState(WindowsWakeState state)

@@ -4,6 +4,8 @@
 #include "settings.h"
 
 #include <QMutex>
+#include <QMap>
+#include <QWaitCondition>
 #include <QAtomicInteger>
 #include <QWindow>
 #include <QQuickWindow>
@@ -50,7 +52,6 @@ class QHBoxLayout;
 class QFrame;
 class StatsOverlayWidget;
 class BufferedPlaybackPacerThread;
-class DeferredPresentPacerThread;
 class DeferredSwapThread;
 
 class QmlMainWindow : public QWindow
@@ -128,10 +129,10 @@ public:
     double queueDepthAverage() const;
     double pendingFrameAge() const;
     QString describePlaceboDiscardReason(qint64 now_us) const;
+    // discard 回调用：pl_queue_reset 期间丢弃的帧不计入丢帧统计
+    bool isPlaceboQueueResetting() const { return placebo_queue_resetting.loadAcquire() != 0; }
 
-    bool amdCard() const;
     bool nvidiaCard() const;
-    bool wasMaximized() const { return was_maximized; };
     bool isWindowAdjustable() const { return is_window_adjustable; }
     void setWindowAdjustable(bool adjustable) { is_window_adjustable = adjustable; }
 
@@ -154,7 +155,6 @@ public:
     Q_INVOKABLE void noteLoadingTransitionComplete();
     Q_INVOKABLE void presentStartupWarmupFrame(unsigned width, unsigned height, bool hdr);
     void armVerbosePlaceboQuietWindow();
-    bool startupWarmupFrameActive() const { return startup_warmup_frame_active; }
 
 public slots:
     void resetPlaceboQueue();
@@ -181,11 +181,9 @@ signals:
     void queueDepthAverageChanged();
     void pendingFrameAgeChanged();
     void loadingTransitionCompleteChanged();
-    void statsOverlayActiveChanged();
 
 private:
     friend class BufferedPlaybackPacerThread;
-    friend class DeferredPresentPacerThread;
     friend class DeferredSwapThread;
 
     struct PendingFrameEntry;
@@ -201,13 +199,11 @@ private:
     void scheduleBufferedUpdate();
     void scheduleBufferedUpdate(UpdateRequestReason reason);
     void updateStatsOverlayGeometry();
-    bool statsOverlayActive() const { return stats_overlay_visible; }
     void armQuickNeedSync(const char *reason);
     void scheduleRenderIfBacklog(UpdateRequestReason reason = UpdateRequestReason::PendingFrame);
     void handleBufferedPlaybackWake(qint64 timer_fire_us);
     void completeStartupVideoVisibility(quint64 generation);
     bool throttleFramePresentation(double interval_s);
-    void handleDeferredPresentWake(qint64 timer_fire_us);
     bool enqueueDeferredSwap(qint64 submit_begin_us,
                              int queue_depth_at_submit,
                              int depth_limit,
@@ -256,6 +252,18 @@ private:
     bool storePendingFrame(ChiakiFfmpegFrame &frame, bool take_ownership = false, bool synthetic_warmup = false);
     bool storeResetSeedFrame(const AVFrame *frame, double pts, float duration, quint64 generation);
     bool storeResetSeedFromPendingFrame(quint64 generation);
+    // 接管 clone 的所有权，作为 generation 对应的 reset seed 保存
+    bool adoptResetSeedFrame(AVFrame *clone, double pts, float duration, quint64 generation);
+    // 调用方需持有 reset_seed_mutex
+    void clearResetSeedLocked();
+    // 调用方需持有 placebo_state_mutex
+    void resetPlaceboQueueLocked();
+    // 调用方需持有 pending_frame_mutex；count_dropped 为 true 时计入丢帧并记录日志
+    void drainPendingOverflowLocked(bool count_dropped);
+    // 调用方需持有 kept_frame_mutex；按需生成硬件帧的 CPU 回退副本
+    AVFrame *keptFrameReplaySourceLocked();
+    // GUI 线程调用：把渲染线程需要的设置拷贝到 render_settings_cache
+    void refreshRenderSettingsCache();
     bool cloneNewestPendingFrameLocked(AVFrame *&clone, double &pts, float &duration, uint64_t *stored_us = nullptr);
     bool applyKeptFrameSnapshot();
     bool applyResetSeedFrame(quint64 generation);
@@ -275,8 +283,8 @@ private:
     bool enqueueKeptFrame(double queue_pts_origin_hint, bool deinterlace_enabled, double &used_origin);
     double queuePtsOriginCached() const;
     void setQueuePtsOriginCached(double queue_pts_origin);
-    const struct pl_filter_config *effectiveFrameMixerConfig(const struct pl_render_params *render_params = nullptr) const;
-    bool effectiveFrameMixerEnabled(const struct pl_render_params *render_params = nullptr) const;
+    const struct pl_filter_config *effectiveFrameMixerConfig() const;
+    bool effectiveFrameMixerEnabled() const;
     bool configuredFrameMixerEnabledForScheduling() const;
     bool has_video = false;
     struct pl_queue_params qparams;
@@ -284,6 +292,10 @@ private:
     // frame_mix points at frames owned by placebo_queue, and pl_queue_reset frees them, so
     // render() marks the mix in use until it returns; both guarded by placebo_state_mutex
     bool frame_mix_in_use = false;
+    // render() 释放 frame_mix 时唤醒等待者，配合 placebo_state_mutex 使用
+    QWaitCondition frame_mix_released;
+    // pl_queue_reset 进行中（在 placebo_state_mutex 内置位）
+    QAtomicInteger<int> placebo_queue_resetting = 0;
     // A timestamp rollback that arrived while frame_mix was in use; the next stored frame resets
     // the queue for it. Guarded by placebo_state_mutex
     bool queue_rollback_pending = false;
@@ -307,8 +319,6 @@ private:
     uint64_t next_frame_target_us = 0;
     double last_throttle_interval_s = 0.0;
     QAtomicInteger<int> present_backpressure_active = 0;
-    QAtomicInteger<int> present_pace_timer_rearm = 0;
-    QAtomicInteger<int> present_pacing_reset_pending = 0;
     QAtomicInteger<int> ui_priority_update_pending = 0;
     QAtomicInteger<int> overlay_interaction_active = 0;
     bool keep_video = false;
@@ -318,7 +328,6 @@ private:
     bool is_window_adjustable = false;
     bool is_stream_window_adjustable = false;
     QAtomicInteger<int> dropped_frames_current = 0;
-    bool going_full = false;
     VideoMode video_mode = VideoMode::Normal;
     float zoom_factor = 0;
     VideoPreset video_preset = VideoPreset::HighQuality;
@@ -328,6 +337,11 @@ private:
     StreamSession *session = {};
     AVBufferRef *vulkan_hw_dev_ctx = nullptr;
     std::atomic<double> queue_depth_average{0.0};
+    // queueDepthAverageChanged / pendingFrameAgeChanged 的节流状态
+    std::atomic<qint64> queue_depth_emit_us{0};
+    std::atomic<double> queue_depth_emitted{-1.0};
+    std::atomic<qint64> pending_age_emit_us{0};
+    std::atomic<double> pending_age_emitted{-1.0};
     QAtomicInteger<int> queue_depth_cached = 0;
     double pending_frame_age = 0.0;
     uint64_t last_placebo_reset_ts = 0;
@@ -355,7 +369,6 @@ private:
     bool render_scheduled = false;
     bool render_pending = false;
     QAtomicInteger<int> render_pending_during_cycle = 0;
-    QAtomicInteger<int> last_update_request_reason = 0;
     QAtomicInteger<int> queue_stored_frame_pending = 0;
     QAtomicInteger<int> pending_frame_submission_active = 0;
     QMutex pending_frame_mutex;
@@ -381,15 +394,14 @@ private:
     double reset_seed_pts = 0.0;
     float reset_seed_duration = 0.0f;
     quint64 reset_seed_generation = 0;
-    QAtomicInteger<quint64> snapshot_generation = 0;
-    QAtomicInteger<quint64> pending_reset_snapshot_generation = 0;
-    QAtomicInteger<quint64> last_reset_snapshot_generation = 0;
     QAtomicInteger<int> stream_session_active = 0;
     QMutex kept_frame_mutex;
     AVFrame *kept_frame = nullptr;
     double kept_frame_pts = 0.0;
     float kept_frame_duration = 0.0f;
     AVFrame *fallback_frame = nullptr;
+    // 当前 kept_frame 是否已尝试过生成 fallback_frame（kept_frame_mutex 保护）
+    bool fallback_frame_attempted = false;
     QAtomicInteger<int> swapchain_recreate_pending = 0;
     QAtomicInteger<int> vulkan_device_lost = 0;
     QAtomicInteger<int> renderer_cache_flush_pending = 0;
@@ -404,7 +416,6 @@ private:
     QAtomicInteger<int> startup_first_real_frame_queued_pending_visibility = 0;
     QAtomicInteger<int> loading_transition_complete = 0;
     QAtomicInteger<int> startup_video_visible_refresh_pending = 0;
-    QAtomicInteger<int> stats_overlay_active = 0;
     StatsOverlayWidget *stats_overlay_widget = nullptr;
     bool stats_overlay_visible = false;
     QAtomicInteger<quint64> startup_video_visible_generation = 0;
@@ -420,7 +431,6 @@ private:
     QQuickRenderControl *quick_render = {};
     QQuickItem *quick_item = {};
     BufferedPlaybackPacerThread *buffered_pace_thread = {};
-    DeferredPresentPacerThread *present_pace_thread = {};
     DeferredSwapThread *deferred_swap_thread = {};
     VkFormat quick_vk_format = VK_FORMAT_UNDEFINED;
     pl_tex quick_tex = {};
@@ -443,8 +453,6 @@ private:
     QAtomicInteger<qint64> last_render_idle_us = 0;
     QAtomicInteger<qint64> last_swap_return_us = 0;
     QAtomicInteger<qint64> last_present_complete_us = 0;
-    QAtomicInteger<qint64> last_present_target_us = 0;
-    QAtomicInteger<qint64> last_present_wakeup_target_us = 0;
     QAtomicInteger<qint64> swap_to_start_gap_estimate_us = 0;
     QAtomicInteger<qint64> start_frame_block_estimate_us = 0;
     QAtomicInteger<qint64> render_submit_estimate_us = 0;
@@ -465,6 +473,25 @@ private:
     const struct pl_hook *fsr_hook = nullptr;
     const struct pl_hook *fsrcnnx_hook_8 = nullptr;
     const struct pl_hook *fsrcnnx_hook_16 = nullptr;
+    // 上次输出 "Activating ... upscaler" 日志时的 hook，仅渲染线程访问
+    const struct pl_hook *last_logged_upscaler_hook = nullptr;
+
+    // 渲染线程逐帧需要的设置；QSettings 不保证同一实例跨线程安全，
+    // 所以由 GUI 线程在设置变更时拷贝到这里，渲染线程只读这份缓存
+    struct RenderSettingsCache {
+        bool has_settings = false;
+        PlaceboUpscaler upscaler = PlaceboUpscaler::None;
+        PlaceboFrameMixer frame_mixer = PlaceboFrameMixer::Oversample;
+        int target_trc = 0;
+        int target_prim = 0;
+        int target_peak = 0;
+        int target_contrast = 0;
+    };
+    RenderSettingsCache renderSettingsSnapshot() const;
+    QMap<QString, QString> renderPlaceboValuesSnapshot() const;
+    mutable QMutex render_settings_mutex;
+    RenderSettingsCache render_settings_cache;
+    QMap<QString, QString> render_placebo_values_cache;
 
     struct {
         PFN_vkGetDeviceProcAddr vkGetDeviceProcAddr;
@@ -480,7 +507,7 @@ private:
         PFN_vkWaitSemaphores vkWaitSemaphores;
         PFN_vkGetPhysicalDeviceQueueFamilyProperties vkGetPhysicalDeviceQueueFamilyProperties;
         PFN_vkGetPhysicalDeviceProperties2 vkGetPhysicalDeviceProperties2;
-    } vk_funcs;
+    } vk_funcs = {};
 
     friend class QmlBackend;
 };

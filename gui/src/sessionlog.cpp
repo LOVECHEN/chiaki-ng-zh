@@ -10,7 +10,6 @@
 #include <QFile>
 #include <QPair>
 #include <QVector>
-#include <QThread>
 
 static void LogCb(ChiakiLogLevel level, const char *msg, void *user);
 static QString SanitizeLogMessage(const QString &msg);
@@ -50,13 +49,12 @@ SessionLog::~SessionLog()
 
 void SessionLog::PrepareShutdown()
 {
-	// Signal that we're shutting down - no more logging allowed
-	shutdown.storeRelaxed(true);
+	// Signal that we're shutting down - no more file logging allowed.
+	// Log() 写文件前持 file_mutex 并再次检查 shutdown，因此这里拿到锁后关闭文件即安全，
+	// 不需要再 sleep 等待。SessionLog 对象本身的存活期由所有者保证：
+	// 所有使用该 ChiakiLog 的线程必须在析构前 join（见 StreamSession 析构顺序）。
+	shutdown.storeRelease(true);
 
-	// Wait a moment for any in-flight log calls to complete
-	QThread::msleep(10);
-
-	// Now safe to clean up
 	QMutexLocker lock(&file_mutex);
 	if(file)
 	{
@@ -73,7 +71,7 @@ void SessionLog::Log(ChiakiLogLevel level, const char *msg)
 	const char *output_msg = sanitized_utf8.constData();
 
 	// Check if we're shutting down - if so, skip file logging
-	if(shutdown.loadRelaxed())
+	if(shutdown.loadAcquire())
 	{
 		chiaki_log_cb_print(level, output_msg, nullptr);
 		return;
@@ -82,7 +80,7 @@ void SessionLog::Log(ChiakiLogLevel level, const char *msg)
 	chiaki_log_cb_print(level, output_msg, nullptr);
 
 	QMutexLocker lock(&file_mutex);
-	if(file && !shutdown.loadRelaxed())
+	if(file && !shutdown.loadAcquire())
 	{
 		static const QString date_format = "yyyy-MM-dd HH:mm:ss:zzzzzz";
 		QString str = QString("[%1] [%2] %3\n").arg(
@@ -167,8 +165,32 @@ static const QRegularExpression &sanitize_session_id_eq_re()
 	return *re;
 }
 
+// 廉价预检：所有脱敏规则都要求消息里出现数字、':'、'='、"session" 或连续 16 个以上十六进制字符之一。
+// 都不满足时直接跳过 9 次正则替换。
+static bool MayNeedSanitize(const QString &msg)
+{
+	int hex_run = 0;
+	for(const QChar c : msg)
+	{
+		const char16_t u = c.unicode();
+		if((u >= '0' && u <= '9') || u == ':' || u == '=')
+			return true;
+		if((u >= 'a' && u <= 'f') || (u >= 'A' && u <= 'F'))
+		{
+			if(++hex_run >= 16)
+				return true;
+		}
+		else
+			hex_run = 0;
+	}
+	return msg.contains(QLatin1String("session"), Qt::CaseInsensitive);
+}
+
 static QString SanitizeLogMessage(const QString &msg)
 {
+	if(!MayNeedSanitize(msg))
+		return msg;
+
 	QString sanitized = msg;
 
 	sanitized.replace(sanitize_ipv4_re(), QStringLiteral("<redacted-ipv4>"));

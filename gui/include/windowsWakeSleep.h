@@ -26,6 +26,12 @@ signals:
     void sleeping();
 
 private:
+    // 与 DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS 布局一致；按实例保存，注册期间必须保持存活
+    struct PowerNotifySubscribeParams {
+        ULONG (CALLBACK *callback)(PVOID context, ULONG type, PVOID setting);
+        PVOID context;
+    };
+    PowerNotifySubscribeParams power_notify_params = {};
     HPOWERNOTIFY hPowerNotify = {};
     WindowsWakeState wake_state = WindowsWakeState::Awake;
 };

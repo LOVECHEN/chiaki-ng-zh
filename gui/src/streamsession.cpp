@@ -17,6 +17,9 @@
 #include <atomic>
 
 #include <algorithm>
+#include <cstdint>
+#include <iterator>
+#include <vector>
 
 #include <cstring>
 
@@ -329,18 +332,15 @@ StreamSessionConnectInfo::StreamSessionConnectInfo(
 	this->duid = std::move(duid);
 	this->auto_regist = auto_regist;
 	this->dpad_touch_increment = settings->GetDpadTouchEnabled() ? settings->GetDpadTouchIncrement(): 0;
-	this->dpad_touch_shortcut1 = settings->GetDpadTouchShortcut1();
-	if(this->dpad_touch_shortcut1 > 0)
-		this->dpad_touch_shortcut1 = 1 << (this->dpad_touch_shortcut1 - 1);
-	this->dpad_touch_shortcut2 = settings->GetDpadTouchShortcut2();
-	if(this->dpad_touch_shortcut2 > 0)
-		this->dpad_touch_shortcut2 = 1 << (this->dpad_touch_shortcut2 - 1);
-	this->dpad_touch_shortcut3 = settings->GetDpadTouchShortcut3();
-	if(this->dpad_touch_shortcut3 > 0)
-		this->dpad_touch_shortcut3 = 1 << (this->dpad_touch_shortcut3 - 1);
-	this->dpad_touch_shortcut4 = settings->GetDpadTouchShortcut4();
-	if(this->dpad_touch_shortcut4 > 0)
-		this->dpad_touch_shortcut4 = 1 << (this->dpad_touch_shortcut4 - 1);
+	const uint shortcut_settings[DPAD_TOUCH_SHORTCUT_COUNT] = {
+		settings->GetDpadTouchShortcut1(),
+		settings->GetDpadTouchShortcut2(),
+		settings->GetDpadTouchShortcut3(),
+		settings->GetDpadTouchShortcut4(),
+	};
+	// 设置里保存的是按钮序号（0 = 未设置），这里转成按钮位掩码
+	for(size_t i = 0; i < DPAD_TOUCH_SHORTCUT_COUNT; i++)
+		this->dpad_touch_shortcuts[i] = shortcut_settings[i] > 0 ? (1u << (shortcut_settings[i] - 1)) : 0;
 }
 
 static void AudioSettingsCb(uint32_t channels, uint32_t rate, void *user);
@@ -404,13 +404,37 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 	player_index = 0;
 	memset(led_color, 0, sizeof(led_color));
 	packet_loss_max = connect_info.packet_loss_max;
+
+	// 先做所有不需要分配资源的校验：构造函数抛异常时析构函数不会执行，
+	// 放在分配之后抛出会泄漏解码器 / opus / speex / holepunch。
+	QByteArray psn_account_id;
+	if(connect_info.duid.isEmpty())
+	{
+		if(connect_info.regist_key.size() != sizeof(ChiakiConnectInfo::regist_key))
+			throw ChiakiException("RegistKey invalid");
+		if(connect_info.morning.size() != sizeof(ChiakiConnectInfo::morning))
+			throw ChiakiException("Morning invalid");
+	}
+	else
+	{
+		psn_account_id = QByteArray::fromBase64(connect_info.psn_account_id.toUtf8());
+		if (psn_account_id.size() != CHIAKI_PSN_ACCOUNT_ID_SIZE) {
+			throw ChiakiException(tr("Invalid Account-ID") + QStringLiteral(": ") + tr("The PSN Account-ID must be exactly %1 bytes encoded as base64.").arg(CHIAKI_PSN_ACCOUNT_ID_SIZE));
+		}
+	}
+
 	ChiakiErrorCode err;
 #if CHIAKI_LIB_ENABLE_PI_DECODER
 	if(connect_info.decoder == Decoder::Pi)
 	{
 		pi_decoder = CHIAKI_NEW(ChiakiPiDecoder);
-		if(chiaki_pi_decoder_init(pi_decoder, log.GetChiakiLog()) != CHIAKI_ERR_SUCCESS)
+		if(!pi_decoder || chiaki_pi_decoder_init(pi_decoder, log.GetChiakiLog()) != CHIAKI_ERR_SUCCESS)
+		{
+			// init 失败时不能调用 fini，只释放结构体本身
+			free(pi_decoder);
+			pi_decoder = nullptr;
 			throw ChiakiException("Failed to initialize Raspberry Pi Decoder");
+		}
 	}
 	else
 	{
@@ -428,6 +452,9 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 		{
 			QString log = QString::fromUtf8(chiaki_log_sniffer_get_buffer(&sniffer));
 			chiaki_log_sniffer_fini(&sniffer);
+			// chiaki_ffmpeg_decoder_init 失败路径已自行清理内部资源，这里只释放对象本身
+			delete ffmpeg_decoder;
+			ffmpeg_decoder = nullptr;
 			throw ChiakiException("Failed to initialize FFMPEG Decoder:\n" + log);
 		}
 		chiaki_log_sniffer_fini(&sniffer);
@@ -443,6 +470,8 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 	chiaki_opus_decoder_init(&opus_decoder, log.GetChiakiLog());
 	chiaki_opus_encoder_init(&opus_encoder, log.GetChiakiLog());
 #if CHIAKI_GUI_ENABLE_SPEEX
+	echo_state = nullptr;
+	preprocess_state = nullptr;
 	speech_processing_enabled = connect_info.speech_processing_enabled;
 	if(speech_processing_enabled)
 	{
@@ -478,10 +507,7 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 	chiaki_connect_info.auto_regist = connect_info.auto_regist;
 	chiaki_connect_info.audio_video_disabled = connect_info.audio_video_disabled;
 
-	dpad_touch_shortcut1 = connect_info.dpad_touch_shortcut1;
-	dpad_touch_shortcut2 = connect_info.dpad_touch_shortcut2;
-	dpad_touch_shortcut3 = connect_info.dpad_touch_shortcut3;
-	dpad_touch_shortcut4 = connect_info.dpad_touch_shortcut4;
+	std::copy(std::begin(connect_info.dpad_touch_shortcuts), std::end(connect_info.dpad_touch_shortcuts), std::begin(dpad_touch_shortcuts));
 	haptic_override = connect_info.haptic_override;
 #if CHIAKI_LIB_ENABLE_PI_DECODER
 	if(connect_info.decoder == Decoder::Pi && chiaki_connect_info.video_profile.codec != CHIAKI_CODEC_H264)
@@ -492,12 +518,8 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 #endif
 	if(connect_info.duid.isEmpty())
 	{
-		if(connect_info.regist_key.size() != sizeof(chiaki_connect_info.regist_key))
-			throw ChiakiException("RegistKey invalid");
+		// 长度已在构造函数开头校验
 		memcpy(chiaki_connect_info.regist_key, connect_info.regist_key.constData(), sizeof(chiaki_connect_info.regist_key));
-
-		if(connect_info.morning.size() != sizeof(chiaki_connect_info.morning))
-			throw ChiakiException("Morning invalid");
 		memcpy(chiaki_connect_info.morning, connect_info.morning.constData(), sizeof(chiaki_connect_info.morning));
 	}
 
@@ -540,17 +562,22 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 	{
 		err = InitiatePsnConnection(connect_info.psn_token);
 		if (err != CHIAKI_ERR_SUCCESS)
+		{
+			CleanupFailedInit();
 			throw ChiakiException("Psn Connection Failed " + QString::fromLocal8Bit(chiaki_error_string(err)));
+		}
 		chiaki_connect_info.holepunch_session = holepunch_session;
-        QByteArray psn_account_id = QByteArray::fromBase64(connect_info.psn_account_id.toUtf8());
-        if (psn_account_id.size() != CHIAKI_PSN_ACCOUNT_ID_SIZE) {
-            throw ChiakiException((tr("Invalid Account-ID"), tr("The PSN Account-ID must be exactly %1 bytes encoded as base64.")).arg(CHIAKI_PSN_ACCOUNT_ID_SIZE));
-        }
-        memcpy(chiaki_connect_info.psn_account_id, psn_account_id.constData(), CHIAKI_PSN_ACCOUNT_ID_SIZE);
+		// Account-ID 已在构造函数开头校验长度
+		memcpy(chiaki_connect_info.psn_account_id, psn_account_id.constData(), CHIAKI_PSN_ACCOUNT_ID_SIZE);
 	}
 	err = chiaki_session_init(&session, &chiaki_connect_info, GetChiakiLog());
 	if(err != CHIAKI_ERR_SUCCESS)
+	{
+		// chiaki_session_init 无论成败都接管 holepunch_session（失败路径内部会 fini），这里不能再释放
+		holepunch_session = nullptr;
+		CleanupFailedInit();
 		throw ChiakiException("Chiaki Session Init failed: " + QString::fromLocal8Bit(chiaki_error_string(err)));
+	}
 	ChiakiCtrlDisplaySink display_sink;
 	display_sink.user = this;
 	display_sink.cantdisplay_cb = CantDisplayCb;
@@ -696,19 +723,71 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 			average_packet_loss = packet_loss;
 			emit AveragePacketLossChanged();
 		}
-		if(session.stream_connection.video_receiver)
+		// video_receiver 由会话线程在 stream_connection.state_mutex 下释放并置空，判空与使用必须持同一把锁。
+		// 连接阶段该锁可能被长时间持有，用 trylock 避免阻塞 GUI 线程，拿不到就跳过本次统计。
+		if(chiaki_mutex_trylock(&session.stream_connection.state_mutex) == CHIAKI_ERR_SUCCESS)
 		{
-			int32_t total = chiaki_video_receiver_get_frames_lost_total(session.stream_connection.video_receiver);
-			if(total > pending_frames_lost)
+			bool has_receiver = false;
+			int32_t total = 0;
+			if(session.stream_connection.video_receiver)
 			{
-				frames_lost += total - pending_frames_lost;
-				emit FramesLostChanged();
+				has_receiver = true;
+				total = chiaki_video_receiver_get_frames_lost_total(session.stream_connection.video_receiver);
 			}
-			pending_frames_lost = total;
+			chiaki_mutex_unlock(&session.stream_connection.state_mutex);
+			if(has_receiver)
+			{
+				if(total > pending_frames_lost)
+				{
+					frames_lost += total - pending_frames_lost;
+					emit FramesLostChanged();
+				}
+				pending_frames_lost = total;
+			}
 		}
 	});
 
 	StartAudioOutDrainThread();
+}
+
+// 构造函数在 chiaki_session_init 成功之前抛异常时调用：析构函数不会执行，
+// 需要手动释放已经初始化的解码器、opus、speex 与尚未交给 session 的 holepunch。
+void StreamSession::CleanupFailedInit()
+{
+	if(holepunch_session)
+	{
+		chiaki_holepunch_session_fini(holepunch_session);
+		holepunch_session = nullptr;
+	}
+	chiaki_opus_decoder_fini(&opus_decoder);
+	chiaki_opus_encoder_fini(&opus_encoder);
+#if CHIAKI_GUI_ENABLE_SPEEX
+	if(echo_state)
+	{
+		speex_echo_state_destroy(echo_state);
+		echo_state = nullptr;
+	}
+	if(preprocess_state)
+	{
+		speex_preprocess_state_destroy(preprocess_state);
+		preprocess_state = nullptr;
+	}
+#endif
+#if CHIAKI_LIB_ENABLE_PI_DECODER
+	if(pi_decoder)
+	{
+		chiaki_pi_decoder_fini(pi_decoder);
+		free(pi_decoder);
+		pi_decoder = nullptr;
+	}
+#endif
+	if(ffmpeg_decoder)
+	{
+		chiaki_ffmpeg_decoder_fini(ffmpeg_decoder);
+		delete ffmpeg_decoder;
+		ffmpeg_decoder = nullptr;
+	}
+	log.PrepareShutdown();
 }
 
 StreamSession::~StreamSession()
@@ -717,14 +796,7 @@ StreamSession::~StreamSession()
 	StopAudioOutDrainThread();
 	if(audio_out)
 		SDL_CloseAudioDevice(audio_out);
-	{
-		QMutexLocker locker(&audio_out_ring_mutex);
-		audio_out_ring_buf.clear();
-		audio_out_ring_read_pos = 0;
-		audio_out_ring_write_pos = 0;
-		audio_out_ring_fill = 0;
-		audio_out_overflow_logged = false;
-	}
+	ResetAudioOutRing(0);
 	if(audio_in)
 		SDL_CloseAudioDevice(audio_in);
 
@@ -830,10 +902,46 @@ void StreamSession::Start()
 	session_started = true;
 }
 
+void StreamSession::RetryStart()
+{
+	if(!retry_pending)
+		return;
+	retry_pending = false;
+	// 上一轮会话线程已经发出 QUIT 事件并即将退出，重启前必须先 join，避免泄漏线程句柄
+	if(session_started)
+	{
+		chiaki_session_join(&session);
+		session_started = false;
+	}
+	try
+	{
+		Start();
+	}
+	catch(const Exception &e)
+	{
+		// 定时器槽里不能让异常穿过 Qt 事件循环
+		CHIAKI_LOGE(GetChiakiLog(), "Session retry failed: %s", e.what());
+		connected = false;
+		emit ConnectedChanged();
+		emit SessionQuit(retry_quit_reason, retry_quit_reason_str.isEmpty() ? QString::fromUtf8(e.what()) : retry_quit_reason_str);
+	}
+}
+
 void StreamSession::Stop()
 {
 	mic_active.storeRelaxed(false);
+	stop_requested = true;
 	chiaki_session_stop(&session);
+	if(retry_pending)
+	{
+		// 正在等待重连时没有会话线程会再发 QUIT 事件，这里补发；异步发出，避免在调用方栈内重入
+		retry_pending = false;
+		QMetaObject::invokeMethod(this, [this]() {
+			connected = false;
+			emit ConnectedChanged();
+			emit SessionQuit(CHIAKI_QUIT_REASON_STOPPED, QString());
+		}, Qt::QueuedConnection);
+	}
 }
 
 void StreamSession::GoToBed()
@@ -1068,89 +1176,40 @@ void StreamSession::HandleTouchEvent(QTouchEvent *event, qreal width, qreal heig
 
 void StreamSession::HandleDpadTouchEvent(ChiakiControllerState *state, bool placeholder)
 {
-	ChiakiControllerState placeholder_touch_state;
 	if(!placeholder)
 		dpad_touch_timer->start();
-	if(state->buttons & CHIAKI_CONTROLLER_BUTTON_DPAD_LEFT)
+	// 方向表：按钮、新触点的起始坐标、每次按下的移动方向（按 左/右/下/上 的原有优先级检查）
+	struct DpadTouchDirection
 	{
-		state->buttons &= ~CHIAKI_CONTROLLER_BUTTON_DPAD_LEFT;
-		if(dpad_touch_id < 0)
-		{
-			dpad_touch_value = QPair<uint16_t, uint16_t>((uint16_t)(0), (uint16_t)(PS_TOUCHPAD_MAXY / 2));
-			dpad_touch_id = chiaki_controller_state_start_touch(&dpad_touch_state, dpad_touch_value.first, dpad_touch_value.second);
-			if(dpad_touch_stop_timer->isActive() && !placeholder)
-				dpad_touch_stop_timer->stop();
-			return;
-		}
+		uint32_t button;
+		int start_x;
+		int start_y;
+		int dx;
+		int dy;
+	};
+	static const DpadTouchDirection directions[] = {
+		{ CHIAKI_CONTROLLER_BUTTON_DPAD_LEFT, 0, PS_TOUCHPAD_MAXY / 2, -1, 0 },
+		{ CHIAKI_CONTROLLER_BUTTON_DPAD_RIGHT, PS_TOUCHPAD_MAXX, PS_TOUCHPAD_MAXY / 2, 1, 0 },
+		{ CHIAKI_CONTROLLER_BUTTON_DPAD_DOWN, PS_TOUCHPAD_MAXX / 2, PS_TOUCHPAD_MAXY, 0, 1 },
+		{ CHIAKI_CONTROLLER_BUTTON_DPAD_UP, PS_TOUCHPAD_MAXX / 2, 0, 0, -1 },
+	};
+	for(const DpadTouchDirection &dir : directions)
+	{
+		if(!(state->buttons & dir.button))
+			continue;
+		state->buttons &= ~dir.button;
 		if(dpad_touch_stop_timer->isActive() && !placeholder)
 			dpad_touch_stop_timer->stop();
-		if(dpad_touch_value.first < dpad_touch_increment)
-			dpad_touch_value.first = 0;
-		else
-			dpad_touch_value.first -= dpad_touch_increment;
-		chiaki_controller_state_set_touch_pos(&dpad_touch_state, dpad_touch_id, dpad_touch_value.first, dpad_touch_value.second);
-		return;
-	}
-	if(state->buttons & CHIAKI_CONTROLLER_BUTTON_DPAD_RIGHT)
-	{
-		state->buttons &= ~CHIAKI_CONTROLLER_BUTTON_DPAD_RIGHT;
 		// starting new touch
 		if(dpad_touch_id < 0)
 		{
-			dpad_touch_value = QPair<uint16_t, uint16_t>((uint16_t)(PS_TOUCHPAD_MAXX), (uint16_t)(PS_TOUCHPAD_MAXY / 2));
+			dpad_touch_value = QPair<uint16_t, uint16_t>((uint16_t)dir.start_x, (uint16_t)dir.start_y);
 			dpad_touch_id = chiaki_controller_state_start_touch(&dpad_touch_state, dpad_touch_value.first, dpad_touch_value.second);
-			if(dpad_touch_stop_timer->isActive() && !placeholder)
-				dpad_touch_stop_timer->stop();
 			return;
 		}
-		if(dpad_touch_stop_timer->isActive() && !placeholder)
-			dpad_touch_stop_timer->stop();
-		if(dpad_touch_value.first > (PS_TOUCHPAD_MAXX - dpad_touch_increment))
-			dpad_touch_value.first = PS_TOUCHPAD_MAXX;
-		else
-			dpad_touch_value.first += dpad_touch_increment;
-		chiaki_controller_state_set_touch_pos(&dpad_touch_state, dpad_touch_id, dpad_touch_value.first, dpad_touch_value.second);
-		return;
-	}
-	if(state->buttons & CHIAKI_CONTROLLER_BUTTON_DPAD_DOWN)
-	{
-		state->buttons &= ~CHIAKI_CONTROLLER_BUTTON_DPAD_DOWN;
-		// starting new touch
-		if(dpad_touch_id < 0)
-		{
-			dpad_touch_value = QPair<uint16_t, uint16_t>((uint16_t)(PS_TOUCHPAD_MAXX / 2), (uint16_t)(PS_TOUCHPAD_MAXY));
-			dpad_touch_id = chiaki_controller_state_start_touch(&dpad_touch_state, dpad_touch_value.first, dpad_touch_value.second);
-			if(dpad_touch_stop_timer->isActive() && !placeholder)
-				dpad_touch_stop_timer->stop();
-			return;
-		}
-		if(dpad_touch_stop_timer->isActive() && !placeholder)
-			dpad_touch_stop_timer->stop();
-		if(dpad_touch_value.second > PS_TOUCHPAD_MAXY - dpad_touch_increment)
-			dpad_touch_value.second = PS_TOUCHPAD_MAXY;
-		else
-			dpad_touch_value.second += dpad_touch_increment;
-		chiaki_controller_state_set_touch_pos(&dpad_touch_state, dpad_touch_id, dpad_touch_value.first, dpad_touch_value.second);
-		return;
-	}
-	if(state->buttons & CHIAKI_CONTROLLER_BUTTON_DPAD_UP)
-	{
-		state->buttons &= ~CHIAKI_CONTROLLER_BUTTON_DPAD_UP;
-		// starting new touch
-		if(dpad_touch_id < 0)
-		{
-			dpad_touch_value = QPair<uint16_t, uint16_t>((uint16_t)(PS_TOUCHPAD_MAXX / 2), (uint16_t)(0));
-			dpad_touch_id = chiaki_controller_state_start_touch(&dpad_touch_state, dpad_touch_value.first, dpad_touch_value.second);
-			if(dpad_touch_stop_timer->isActive() && !placeholder)
-				dpad_touch_stop_timer->stop();
-			return;
-		}
-		if(dpad_touch_stop_timer->isActive() && !placeholder)
-			dpad_touch_stop_timer->stop();
-		if(dpad_touch_value.second < dpad_touch_increment)
-			dpad_touch_value.second = 0;
-		else
-			dpad_touch_value.second -= dpad_touch_increment;
+		const int increment = dpad_touch_increment;
+		dpad_touch_value.first = (uint16_t)std::clamp((int)dpad_touch_value.first + dir.dx * increment, 0, (int)PS_TOUCHPAD_MAXX);
+		dpad_touch_value.second = (uint16_t)std::clamp((int)dpad_touch_value.second + dir.dy * increment, 0, (int)PS_TOUCHPAD_MAXY);
 		chiaki_controller_state_set_touch_pos(&dpad_touch_state, dpad_touch_id, dpad_touch_value.first, dpad_touch_value.second);
 		return;
 	}
@@ -1170,6 +1229,16 @@ void StreamSession::UpdateGamepads()
 			if (controller->IsDualSense() || controller->IsDualSenseEdge())
 			{
 				DisconnectHaptics();
+			}
+			// 与连接时的计数严格对称（B20：断开手持设备时原先漏了 --）
+			if(controller->IsHandheld())
+			{
+#if CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE
+				if(!sdeck)
+					haptics_handheld--;
+#else
+				haptics_handheld--;
+#endif
 			}
 			if (!controller->IsHandheld() && !controller->IsSteamVirtualUnmasked())
 			{
@@ -1219,8 +1288,6 @@ void StreamSession::UpdateGamepads()
 			});
 			if (controller->IsDualSense() || controller->IsDualSenseEdge())
 			{
-				uint8_t trigger_intensity = (ps5_trigger_intensity < 0) ? 0xF0 : ps5_trigger_intensity;
-				uint8_t rumble_intensity = (ps5_rumble_intensity < 0) ? 0x0F : ps5_rumble_intensity;
 				controller->SetDualsenseMic(muted);
 				if(this->haptics_output > 0)
 					continue;
@@ -1231,6 +1298,30 @@ void StreamSession::UpdateGamepads()
 	}
 	SendFeedbackState();
 #endif
+}
+
+bool StreamSession::SkipHandheldHaptics(Controller *controller) const
+{
+	// 手持设备（及 Steam Deck 上 Steam 暴露的虚拟手柄）在 haptics_handheld < 1 时不接收震动
+#if CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE
+	return haptics_handheld < 1 && (controller->IsHandheld() || (sdeck && controller->IsSteamVirtualUnmasked()));
+#else
+	return haptics_handheld < 1 && controller->IsHandheld();
+#endif
+}
+
+uint8_t StreamSession::DualSenseIntensityByte() const
+{
+	const uint8_t trigger_intensity = (ps5_trigger_intensity < 0) ? 0xF0 : ps5_trigger_intensity;
+	const uint8_t rumble_intensity = (ps5_rumble_intensity < 0) ? 0x0F : ps5_rumble_intensity;
+	return trigger_intensity | rumble_intensity;
+}
+
+int16_t StreamSession::ClampScaleS16(int16_t sample, float scale)
+{
+	int32_t adjusted = static_cast<int32_t>(sample) * scale;
+	adjusted = (adjusted > INT16_MAX) ? INT16_MAX : adjusted;
+	return static_cast<int16_t>((adjusted < INT16_MIN) ? INT16_MIN : adjusted);
 }
 
 void StreamSession::WaitHaptics()
@@ -1266,61 +1357,15 @@ void StreamSession::RetryHaptics(quint64 generation)
 
 void StreamSession::DpadSendFeedbackState()
 {
-	ChiakiControllerState state;
-	chiaki_controller_state_set_idle(&state);
-
-#if CHIAKI_GUI_ENABLE_SETSU
-	// setsu is the one that potentially has gyro/accel/orient so copy that directly first
-	state = setsu_state;
-#endif
-
-	for(auto controller : controllers)
-	{
-		auto controller_state = controller->GetState();
-		chiaki_controller_state_or(&state, &state, &controller_state);
-	}
-
-#if CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE
-	chiaki_controller_state_or(&state, &state, &sdeck_state);
-#endif
-	chiaki_controller_state_or(&state, &state, &keyboard_state);
-	chiaki_controller_state_or(&state, &state, &touch_state);
-
-	if(input_block)
-	{
-		// Only unblock input after all buttons were released
-		if(input_block == 2 && !state.buttons)
-			input_block = 0;
-		else
-		{
-			chiaki_controller_state_set_idle(&state);
-			chiaki_controller_state_set_idle(&keyboard_state);
-		}
-	}
-	if((dpad_touch_shortcut1 || dpad_touch_shortcut2 || dpad_touch_shortcut3 || dpad_touch_shortcut4) && (!dpad_touch_shortcut1 || (state.buttons & dpad_touch_shortcut1)) && (!dpad_touch_shortcut2 || (state.buttons & dpad_touch_shortcut2)) && (!dpad_touch_shortcut3 || (state.buttons & dpad_touch_shortcut3)) && (!dpad_touch_shortcut4 || (state.buttons & dpad_touch_shortcut4)))
-	{
-		if(!dpad_regular_touch_switched)
-		{
-			dpad_regular_touch_switched = true;
-			dpad_regular = !dpad_regular;
-		}
-	}
-	else
-		dpad_regular_touch_switched = false;
-	if(dpad_touch_increment && !dpad_regular && (state.buttons & (CHIAKI_CONTROLLER_BUTTON_DPAD_DOWN | CHIAKI_CONTROLLER_BUTTON_DPAD_LEFT | CHIAKI_CONTROLLER_BUTTON_DPAD_RIGHT | CHIAKI_CONTROLLER_BUTTON_DPAD_UP)))
-	{
-		HandleDpadTouchEvent(&state, true);
-	}
-	else
-	{
-		if(dpad_touch_id >= 0 && !dpad_touch_stop_timer->isActive())
-			dpad_touch_stop_timer->start(NEW_DPAD_TOUCH_INTERVAL_MS);
-	}
-	chiaki_controller_state_or(&state, &state, &dpad_touch_state);
-	chiaki_session_set_controller_state(&session, &state);
+	SendFeedbackStateImpl(true);
 }
 
 void StreamSession::SendFeedbackState()
+{
+	SendFeedbackStateImpl(false);
+}
+
+void StreamSession::SendFeedbackStateImpl(bool dpad_placeholder)
 {
 	ChiakiControllerState state;
 	chiaki_controller_state_set_idle(&state);
@@ -1353,7 +1398,18 @@ void StreamSession::SendFeedbackState()
 			chiaki_controller_state_set_idle(&keyboard_state);
 		}
 	}
-	if((dpad_touch_shortcut1 || dpad_touch_shortcut2 || dpad_touch_shortcut3 || dpad_touch_shortcut4) && (!dpad_touch_shortcut1 || (state.buttons & dpad_touch_shortcut1)) && (!dpad_touch_shortcut2 || (state.buttons & dpad_touch_shortcut2)) && (!dpad_touch_shortcut3 || (state.buttons & dpad_touch_shortcut3)) && (!dpad_touch_shortcut4 || (state.buttons & dpad_touch_shortcut4)))
+	// 所有已配置的快捷键同时按下时切换 dpad 常规 / 触摸模式
+	bool any_shortcut = false;
+	bool all_shortcuts_pressed = true;
+	for(uint shortcut : dpad_touch_shortcuts)
+	{
+		if(!shortcut)
+			continue;
+		any_shortcut = true;
+		if(!(state.buttons & shortcut))
+			all_shortcuts_pressed = false;
+	}
+	if(any_shortcut && all_shortcuts_pressed)
 	{
 		if(!dpad_regular_touch_switched)
 		{
@@ -1365,7 +1421,7 @@ void StreamSession::SendFeedbackState()
 		dpad_regular_touch_switched = false;
 	if(dpad_touch_increment && !dpad_regular && (state.buttons & (CHIAKI_CONTROLLER_BUTTON_DPAD_DOWN | CHIAKI_CONTROLLER_BUTTON_DPAD_LEFT | CHIAKI_CONTROLLER_BUTTON_DPAD_RIGHT | CHIAKI_CONTROLLER_BUTTON_DPAD_UP)))
 	{
-		HandleDpadTouchEvent(&state);
+		HandleDpadTouchEvent(&state, dpad_placeholder);
 	}
 	else
 	{
@@ -1387,14 +1443,7 @@ void StreamSession::InitAudio(unsigned int channels, unsigned int rate)
 		SDL_CloseAudioDevice(audio_out);
 		audio_out = 0;
 	}
-	{
-		QMutexLocker locker(&audio_out_ring_mutex);
-		audio_out_ring_buf.clear();
-		audio_out_ring_read_pos = 0;
-		audio_out_ring_write_pos = 0;
-		audio_out_ring_fill = 0;
-		audio_out_overflow_logged = false;
-	}
+	ResetAudioOutRing(0);
 
 	SDL_AudioSpec spec = {0};
 	spec.freq = rate;
@@ -1426,14 +1475,7 @@ void StreamSession::InitAudio(unsigned int channels, unsigned int rate)
 			"Audio output '%s' opened with converted format %#x, %u channels @ %u Hz (requested %#x, %u channels @ %u Hz)",
 			qPrintable(audio_out_device_name), obtained.format, obtained.channels, obtained.freq, spec.format, spec.channels, spec.freq);
 
-	{
-		QMutexLocker locker(&audio_out_ring_mutex);
-		audio_out_ring_buf.resize((int)(audio_buffer_size * 8));
-		audio_out_ring_read_pos = 0;
-		audio_out_ring_write_pos = 0;
-		audio_out_ring_fill = 0;
-		audio_out_overflow_logged = false;
-	}
+	ResetAudioOutRing((size_t)audio_buffer_size * 8);
 
 	SDL_PauseAudioDevice(audio_out, 0);
 	StartAudioOutDrainThread();
@@ -1450,15 +1492,7 @@ void StreamSession::InitMic(unsigned int channels, unsigned int rate)
 			free(mic_buf.buf);
 			mic_buf.buf = nullptr;
 		}
-		{
-			QMutexLocker locker(&mic_ring_mutex);
-			mic_ring_buf.clear();
-			mic_ring_read_pos = 0;
-			mic_ring_write_pos = 0;
-			mic_ring_fill = 0;
-			mic_ring_drain_queued = false;
-			mic_ring_overflow_logged = false;
-		}
+		ResetMicRing(0);
 #if CHIAKI_GUI_ENABLE_SPEEX
 		if(mic_resampler_buf)
 		{
@@ -1494,15 +1528,7 @@ void StreamSession::InitMic(unsigned int channels, unsigned int rate)
 		CHIAKI_LOGE(GetChiakiLog(), "Could not allocate memory for mic buf, aborting mic startup");
 		return;
 	}
-	{
-		QMutexLocker locker(&mic_ring_mutex);
-		mic_ring_buf.resize((int)(mic_buf.size_bytes * 8));
-		mic_ring_read_pos = 0;
-		mic_ring_write_pos = 0;
-		mic_ring_fill = 0;
-		mic_ring_drain_queued = false;
-		mic_ring_overflow_logged = false;
-	}
+	ResetMicRing((size_t)mic_buf.size_bytes * 8);
 
 #if CHIAKI_GUI_ENABLE_SPEEX
 	if(speech_processing_enabled)
@@ -1582,6 +1608,17 @@ void StreamSession::InitMic(unsigned int channels, unsigned int rate)
 			qPrintable(audio_in_device_name), obtained.channels, obtained.freq, obtained.size);
 }
 
+void StreamSession::ResetMicRing(size_t capacity)
+{
+	QMutexLocker locker(&mic_ring_mutex);
+	if(capacity)
+		mic_ring.allocate(capacity);
+	else
+		mic_ring.release();
+	mic_ring_drain_queued = false;
+	mic_ring_overflow_logged = false;
+}
+
 void StreamSession::QueueMicData(const uint8_t *micdata, size_t micdata_size)
 {
 	bool schedule_drain = false;
@@ -1590,36 +1627,14 @@ void StreamSession::QueueMicData(const uint8_t *micdata, size_t micdata_size)
 
 	{
 		QMutexLocker locker(&mic_ring_mutex);
-		size_t capacity = (size_t)mic_ring_buf.size();
-		if(capacity == 0 || micdata_size == 0)
+		bool dropped_stale = false;
+		if(!mic_ring.push(reinterpret_cast<const char *>(micdata), micdata_size, &dropped_stale))
 			return;
-
-		if(micdata_size >= capacity)
+		if(dropped_stale && !mic_ring_overflow_logged)
 		{
-			micdata += micdata_size - capacity;
-			micdata_size = capacity;
-			mic_ring_read_pos = 0;
-			mic_ring_write_pos = 0;
-			mic_ring_fill = 0;
+			CHIAKI_LOGW(log.GetChiakiLog(), "Mic ring buffer overflow, dropping stale captured audio");
+			mic_ring_overflow_logged = true;
 		}
-		else if(micdata_size > capacity - mic_ring_fill)
-		{
-			size_t bytes_to_drop = micdata_size - (capacity - mic_ring_fill);
-			mic_ring_read_pos = (mic_ring_read_pos + bytes_to_drop) % capacity;
-			mic_ring_fill -= bytes_to_drop;
-			if(!mic_ring_overflow_logged)
-			{
-				CHIAKI_LOGW(log.GetChiakiLog(), "Mic ring buffer overflow, dropping stale captured audio");
-				mic_ring_overflow_logged = true;
-			}
-		}
-
-		size_t first_copy = qMin(micdata_size, capacity - mic_ring_write_pos);
-		memcpy(mic_ring_buf.data() + mic_ring_write_pos, micdata, first_copy);
-		if(micdata_size > first_copy)
-			memcpy(mic_ring_buf.data(), micdata + first_copy, micdata_size - first_copy);
-		mic_ring_write_pos = (mic_ring_write_pos + micdata_size) % capacity;
-		mic_ring_fill += micdata_size;
 
 		if(!mic_ring_drain_queued)
 		{
@@ -1643,28 +1658,20 @@ void StreamSession::DrainMicRingBuffer()
 		QByteArray micdata;
 		{
 			QMutexLocker locker(&mic_ring_mutex);
-			if(mic_ring_fill == 0)
+			if(mic_ring.empty())
 			{
 				mic_ring_drain_queued = false;
 				mic_ring_overflow_logged = false;
 				return;
 			}
-
-			size_t capacity = (size_t)mic_ring_buf.size();
-			size_t chunk_size = qMin(mic_ring_fill, capacity - mic_ring_read_pos);
-			micdata = QByteArray(mic_ring_buf.constData() + mic_ring_read_pos, (int)chunk_size);
-			mic_ring_read_pos = (mic_ring_read_pos + chunk_size) % capacity;
-			mic_ring_fill -= chunk_size;
+			micdata = mic_ring.take(SIZE_MAX);
 		}
 
 		if(!mic_active.loadRelaxed())
 		{
 			QMutexLocker locker(&mic_ring_mutex);
 			mic_ring_drain_queued = false;
-			mic_ring_buf.clear();
-			mic_ring_read_pos = 0;
-			mic_ring_write_pos = 0;
-			mic_ring_fill = 0;
+			mic_ring.release();
 			mic_ring_overflow_logged = false;
 			return;
 		}
@@ -1722,8 +1729,11 @@ void StreamSession::ReadMic(const QByteArray &micdata)
 	if(!mic_active.loadRelaxed())
 		return;
 #if CHIAKI_GUI_ENABLE_SPEEX
-	QByteArray echo_buf_storage(mic_buf.size_bytes, 0);
-	auto echo_buf = reinterpret_cast<int16_t *>(echo_buf_storage.data());
+	// 复用成员缓冲，避免每次读麦克风都分配
+	if(mic_echo_buf.size() != (int)mic_buf.size_bytes)
+		mic_echo_buf.resize((int)mic_buf.size_bytes);
+	mic_echo_buf.fill(0);
+	auto echo_buf = reinterpret_cast<int16_t *>(mic_echo_buf.data());
 #endif
 	const uint8_t *micdata_ptr = reinterpret_cast<const uint8_t *>(micdata.constData());
 	size_t micdata_size = (size_t)micdata.size();
@@ -1786,16 +1796,19 @@ void StreamSession::InitHaptics()
 	}
 #endif
 
-	SDL_AudioCVT cvt;
 	if(SDL_BuildAudioCVT(&haptics_cvt, AUDIO_S16SYS, 4, 3000, AUDIO_S16SYS, 4, 48000) < 0)
 	{
 		CHIAKI_LOGE(log.GetChiakiLog(), "Failed to build haptics audio converter: %s", SDL_GetError());
 		return;
 	}
 	haptics_cvt.len = 240;  // 10 16bit stereo samples
-	haptics_resampler_buf = (uint8_t*) calloc(haptics_cvt.len * haptics_cvt.len_mult, sizeof(uint8_t));
+	haptics_resampler_buf_size = (size_t)haptics_cvt.len * haptics_cvt.len_mult;
+	haptics_resampler_buf = (uint8_t*) calloc(haptics_resampler_buf_size, sizeof(uint8_t));
 	if(!haptics_resampler_buf)
+	{
+		haptics_resampler_buf_size = 0;
 		CHIAKI_LOGE(log.GetChiakiLog(),"Haptics resampler buf could not be allocated");
+	}
 }
 
 void StreamSession::DisconnectHaptics()
@@ -1829,11 +1842,7 @@ void StreamSession::ConnectRumbleHaptics()
 		QMetaObject::invokeMethod(this, [this, strength]() {
 			for(auto controller : controllers)
 			{
-#if CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE
-				if(haptics_handheld < 1 && (controller->IsHandheld() || (sdeck && controller->IsSteamVirtualUnmasked())))
-#else
-				if(haptics_handheld < 1 && controller->IsHandheld())
-#endif
+				if(SkipHandheldHaptics(controller))
 					continue;
 
 				if(strength > 0 || rumble_haptics_on)
@@ -1956,27 +1965,47 @@ void StreamSession::StopSdeckHaptics()
 }
 #endif
 
+void StreamSession::ResetAudioOutRing(size_t capacity)
+{
+	QMutexLocker locker(&audio_out_ring_mutex);
+	if(capacity)
+		audio_out_ring.allocate(capacity);
+	else
+		audio_out_ring.release();
+	audio_out_overflow_logged = false;
+}
+
+void StreamSession::ClearAudioOutBacklogIfLagging()
+{
+	// If the SDL queue runs away, drop the stale backlog and resume from the latest frame.
+	if(SDL_GetQueuedAudioSize(audio_out) <= 3 * audio_buffer_size)
+		return;
+	CHIAKI_LOGW(log.GetChiakiLog(), "Audio queue exceeded latency threshold, clearing queued audio");
+	SDL_ClearQueuedAudio(audio_out);
+	QMutexLocker locker(&audio_out_ring_mutex);
+	audio_out_ring.reset();
+	audio_out_overflow_logged = false;
+}
+
 void StreamSession::PushAudioFrame(int16_t *og_buf, size_t samples_count)
 {
 	if(!audio_out || !audio_volume)
 		return;
 
-	QByteArray buf((int)(samples_count * audio_out_sample_size), 0);
+	// 复用成员缓冲（只在会话音频线程调用），避免每个音频帧都分配一次 QByteArray
+	const int frame_size = (int)(samples_count * audio_out_sample_size);
+	if(audio_out_frame_buf.size() != frame_size)
+		audio_out_frame_buf.resize(frame_size);
+	QByteArray &buf = audio_out_frame_buf;
 
 	// qDebug() << "Audio queue" << (SDL_GetQueuedAudioSize(audio_out) / audio_out_sample_size / samples_count) * 10 << "ms";
-	// If the SDL queue runs away, drop the stale backlog and resume from the latest frame.
-	if(SDL_GetQueuedAudioSize(audio_out) > 3 * audio_buffer_size)
-	{
-		CHIAKI_LOGW(log.GetChiakiLog(), "Audio queue exceeded latency threshold, clearing queued audio");
-		SDL_ClearQueuedAudio(audio_out);
-		QMutexLocker locker(&audio_out_ring_mutex);
-		audio_out_ring_read_pos = 0;
-		audio_out_ring_write_pos = 0;
-		audio_out_ring_fill = 0;
-		audio_out_overflow_logged = false;
-	}
+	ClearAudioOutBacklogIfLagging();
 	if(audio_volume < SDL_MIX_MAXVOLUME)
+	{
+		// SDL_MixAudioFormat 是叠加混音，目标缓冲必须先清零
+		memset(buf.data(), 0, (size_t)buf.size());
 		SDL_MixAudioFormat((uint8_t *)buf.data(), (uint8_t *)og_buf, AUDIO_S16SYS, buf.size(), audio_volume);
+	}
 	else
 		memcpy(buf.data(), og_buf, (size_t)buf.size());
 #if CHIAKI_GUI_ENABLE_SPEEX
@@ -1988,64 +2017,42 @@ void StreamSession::PushAudioFrame(int16_t *og_buf, size_t samples_count)
 			CHIAKI_LOGW(log.GetChiakiLog(),
 				"Skipping echo reference frame with unexpected size %d, expected %u",
 				buf.size(), mic_buf.size_bytes * 2);
-			goto queue_audio;
 		}
-		SDL_AudioCVT cvt = echo_speex_cvt;
-		cvt.len = mic_buf.size_bytes * 2;
-		cvt.buf = echo_resampler_buf;
-		memcpy(echo_resampler_buf, buf.constData(), mic_buf.size_bytes * 2);
-		if(SDL_ConvertAudio(&cvt) != 0)
+		else
 		{
-			CHIAKI_LOGE(log.GetChiakiLog(), "Failed to resample echo audio: %s", SDL_GetError());
-			return;
+			SDL_AudioCVT cvt = echo_speex_cvt;
+			cvt.len = mic_buf.size_bytes * 2;
+			cvt.buf = echo_resampler_buf;
+			memcpy(echo_resampler_buf, buf.constData(), mic_buf.size_bytes * 2);
+			// 回声参考帧转换失败只影响回声消除，本帧音频仍然正常播放
+			if(SDL_ConvertAudio(&cvt) != 0)
+				CHIAKI_LOGE(log.GetChiakiLog(), "Failed to resample echo audio: %s", SDL_GetError());
+			else
+			{
+				QByteArray echo_frame(reinterpret_cast<const char *>(echo_resampler_buf), cvt.len_cvt);
+				QMutexLocker locker(&echo_to_cancel_mutex);
+				if(echo_to_cancel.size() >= ECHO_QUEUE_MAX)
+					echo_to_cancel.dequeue();
+				echo_to_cancel.enqueue(echo_frame);
+			}
 		}
-		QByteArray echo_frame(reinterpret_cast<const char *>(echo_resampler_buf), cvt.len_cvt);
-		QMutexLocker locker(&echo_to_cancel_mutex);
-		if(echo_to_cancel.size() >= ECHO_QUEUE_MAX)
-			echo_to_cancel.dequeue();
-		echo_to_cancel.enqueue(echo_frame);
 	}
 #endif
-queue_audio:
-	QueueAudioOutData(buf);
+	QueueAudioOutData(buf.constData(), (size_t)buf.size());
 }
 
-void StreamSession::QueueAudioOutData(const QByteArray &audio_data)
+void StreamSession::QueueAudioOutData(const char *data, size_t data_size)
 {
 	{
 		QMutexLocker locker(&audio_out_ring_mutex);
-		size_t capacity = (size_t)audio_out_ring_buf.size();
-		size_t data_size = (size_t)audio_data.size();
-		if(capacity == 0 || data_size == 0)
+		bool dropped_stale = false;
+		if(!audio_out_ring.push(data, data_size, &dropped_stale))
 			return;
-
-		const char *data = audio_data.constData();
-		if(data_size >= capacity)
+		if(dropped_stale && !audio_out_overflow_logged)
 		{
-			data += data_size - capacity;
-			data_size = capacity;
-			audio_out_ring_read_pos = 0;
-			audio_out_ring_write_pos = 0;
-			audio_out_ring_fill = 0;
+			CHIAKI_LOGW(log.GetChiakiLog(), "Audio output ring overflow, dropping stale queued audio");
+			audio_out_overflow_logged = true;
 		}
-		else if(data_size > capacity - audio_out_ring_fill)
-		{
-			size_t bytes_to_drop = data_size - (capacity - audio_out_ring_fill);
-			audio_out_ring_read_pos = (audio_out_ring_read_pos + bytes_to_drop) % capacity;
-			audio_out_ring_fill -= bytes_to_drop;
-			if(!audio_out_overflow_logged)
-			{
-				CHIAKI_LOGW(log.GetChiakiLog(), "Audio output ring overflow, dropping stale queued audio");
-				audio_out_overflow_logged = true;
-			}
-		}
-
-		size_t first_copy = qMin(data_size, capacity - audio_out_ring_write_pos);
-		memcpy(audio_out_ring_buf.data() + audio_out_ring_write_pos, data, first_copy);
-		if(data_size > first_copy)
-			memcpy(audio_out_ring_buf.data(), data + first_copy, data_size - first_copy);
-		audio_out_ring_write_pos = (audio_out_ring_write_pos + data_size) % capacity;
-		audio_out_ring_fill += data_size;
 	}
 
 	{
@@ -2061,16 +2068,7 @@ void StreamSession::DrainAudioOutRingBuffer()
 
 	while(audio_out)
 	{
-		if(SDL_GetQueuedAudioSize(audio_out) > 3 * audio_buffer_size)
-		{
-			CHIAKI_LOGW(log.GetChiakiLog(), "Audio queue exceeded latency threshold, clearing queued audio");
-			SDL_ClearQueuedAudio(audio_out);
-			QMutexLocker locker(&audio_out_ring_mutex);
-			audio_out_ring_read_pos = 0;
-			audio_out_ring_write_pos = 0;
-			audio_out_ring_fill = 0;
-			audio_out_overflow_logged = false;
-		}
+		ClearAudioOutBacklogIfLagging();
 
 		if(SDL_GetQueuedAudioSize(audio_out) >= target_queue_size)
 			break;
@@ -2078,18 +2076,14 @@ void StreamSession::DrainAudioOutRingBuffer()
 		QByteArray audio_chunk;
 		{
 			QMutexLocker locker(&audio_out_ring_mutex);
-			if(audio_out_ring_fill == 0)
+			if(audio_out_ring.empty())
 			{
 				audio_out_overflow_logged = false;
 				return;
 			}
 
-			size_t capacity = (size_t)audio_out_ring_buf.size();
 			size_t remaining_target = target_queue_size - SDL_GetQueuedAudioSize(audio_out);
-			size_t chunk_size = qMin(audio_out_ring_fill, qMin(remaining_target, capacity - audio_out_ring_read_pos));
-			audio_chunk = QByteArray(audio_out_ring_buf.constData() + audio_out_ring_read_pos, (int)chunk_size);
-			audio_out_ring_read_pos = (audio_out_ring_read_pos + chunk_size) % capacity;
-			audio_out_ring_fill -= chunk_size;
+			audio_chunk = audio_out_ring.take(remaining_target);
 		}
 
 		if(SDL_QueueAudio(audio_out, audio_chunk.constData(), (Uint32)audio_chunk.size()) < 0)
@@ -2152,7 +2146,7 @@ void StreamSession::AudioOutDrainThreadMain()
 			bool has_pending_audio = false;
 			{
 				QMutexLocker locker(&audio_out_ring_mutex);
-				has_pending_audio = audio_out && audio_out_ring_fill > 0;
+				has_pending_audio = audio_out && !audio_out_ring.empty();
 			}
 			if(!has_pending_audio)
 				break;
@@ -2233,15 +2227,9 @@ void StreamSession::PushHapticsFrame(uint8_t *buf, size_t buf_size)
 		{
 			size_t cur = i * sample_size;
 			memcpy(&amplitudel, buf + cur, sizeof(int16_t));
-			int32_t adjustedl = (int32_t)amplitudel * intensity;
-			adjustedl = (adjustedl > INT16_MAX) ? INT16_MAX : adjustedl;
-			amplitudel = (adjustedl < INT16_MIN) ? INT16_MIN : adjustedl;
-			packetl.haptic_packet[i] = amplitudel;
+			packetl.haptic_packet[i] = ClampScaleS16(amplitudel, intensity);
 			memcpy(&amplituder, buf + cur + sizeof(int16_t), sizeof(int16_t));
-			int32_t adjustedr = (int32_t)amplituder * intensity;
-			adjustedr = (adjustedr > INT16_MAX) ? INT16_MAX : adjustedr;
-			amplituder = (adjustedr < INT16_MIN) ? INT16_MIN : adjustedr;
-			packetr.haptic_packet[i] = amplituder;
+			packetr.haptic_packet[i] = ClampScaleS16(amplituder, intensity);
 		}
 		emit SdeckHapticPushed(packetl, packetr);
 		return;
@@ -2309,13 +2297,10 @@ void StreamSession::PushHapticsFrame(uint8_t *buf, size_t buf_size)
 		bool send_rumble_haptics = false;
 		for(auto controller : controllers)
 		{
-#if CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE
-			if(haptics_handheld < 1 && (controller->IsHandheld() || (sdeck && controller->IsSteamVirtualUnmasked())))
-#else
-			if(haptics_handheld < 1 && controller->IsHandheld())
-#endif
+			if(SkipHandheldHaptics(controller))
 				continue;
 			send_rumble_haptics = true;
+			break;
 		}
 		if(send_rumble_haptics)
 			emit RumbleHapticPushed(strength);
@@ -2330,13 +2315,27 @@ void StreamSession::PushHapticsFrame(uint8_t *buf, size_t buf_size)
 		CHIAKI_LOGE(log.GetChiakiLog(), "Haptics output is active without a resampler buffer");
 		return;
 	}
+	// 4 声道重混后长度为 buf_size * 2，SDL_ConvertAudio 需要 len * len_mult 字节的缓冲。
+	// buf_size 来自网络（最大 252），超出 InitHaptics 预分配的 240 * len_mult 时按需扩容，否则会堆溢出。
+	const size_t needed_buf_size = buf_size * 2 * (size_t)haptics_cvt.len_mult;
+	if(needed_buf_size > haptics_resampler_buf_size)
+	{
+		uint8_t *grown = (uint8_t *)realloc(haptics_resampler_buf, needed_buf_size);
+		if(!grown)
+		{
+			CHIAKI_LOGE(log.GetChiakiLog(), "Failed to grow haptics resampler buf to %zu bytes", needed_buf_size);
+			return;
+		}
+		haptics_resampler_buf = grown;
+		haptics_resampler_buf_size = needed_buf_size;
+	}
 	SDL_AudioCVT cvt = haptics_cvt;
-	cvt.len = buf_size * 2;
+	cvt.len = (int)(buf_size * 2);
 	cvt.buf = haptics_resampler_buf;
 	// Remix to 4 channels
 	if(haptic_override > 0.99 && haptic_override < 1.01)
 	{
-		for (int i=0; i < buf_size; i+=4)
+		for (size_t i=0; i < buf_size; i+=4)
 		{
 			SDL_memset(haptics_resampler_buf + i * 2, 0, 4);
 			SDL_memcpy(haptics_resampler_buf + (i * 2) + 4, buf + i, 4);
@@ -2344,20 +2343,14 @@ void StreamSession::PushHapticsFrame(uint8_t *buf, size_t buf_size)
 	}
 	else
 	{
-		for (int i=0; i < buf_size; i+=4)
+		for (size_t i=0; i < buf_size; i+=4)
 		{
 			SDL_memset(haptics_resampler_buf + i * 2, 0, 4);
 			SDL_memcpy(haptics_resampler_buf + (i * 2) + 4, buf + i, 4);
-			int16_t amplitudel = (*reinterpret_cast<int16_t *>(haptics_resampler_buf + (i * 2) + 4));
-			int32_t adjustedl = static_cast<int32_t>(amplitudel) * haptic_override;
-			adjustedl = (adjustedl > INT16_MAX) ? INT16_MAX : adjustedl;
-			amplitudel = (adjustedl < INT16_MIN) ? INT16_MIN : adjustedl;
-			(*reinterpret_cast<int16_t *>(haptics_resampler_buf + (i * 2) + 4)) = amplitudel;
-			int16_t amplituder = (*reinterpret_cast<int16_t *>(haptics_resampler_buf + (i * 2) + 6));
-			int32_t adjustedr = static_cast<int32_t>(amplituder) * haptic_override;
-			adjustedr = (adjustedr > INT16_MAX) ? INT16_MAX : adjustedr;
-			amplituder = (adjustedr < INT16_MIN) ? INT16_MIN : adjustedr;
-			(*reinterpret_cast<int16_t *>(haptics_resampler_buf + (i * 2) + 6)) = amplituder;
+			int16_t *amplitudel = reinterpret_cast<int16_t *>(haptics_resampler_buf + (i * 2) + 4);
+			*amplitudel = ClampScaleS16(*amplitudel, haptic_override);
+			int16_t *amplituder = reinterpret_cast<int16_t *>(haptics_resampler_buf + (i * 2) + 6);
+			*amplituder = ClampScaleS16(*amplituder, haptic_override);
 		}
 	}
 	// Resample to 48kHZ
@@ -2392,7 +2385,23 @@ void StreamSession::Event(ChiakiEvent *event)
 		case CHIAKI_EVENT_QUIT:
 			if(!connected && !holepunch_session && chiaki_quit_reason_is_error(event->quit.reason) && connect_timer.elapsed() < SESSION_RETRY_SECONDS * 1000)
 			{
-				QTimer::singleShot(SESSION_RETRY_SECONDS / 3, this, &StreamSession::Start);
+				// Event() 运行在会话线程，重试状态统一切回 StreamSession 所在线程处理
+				const ChiakiQuitReason reason = event->quit.reason;
+				const QString reason_str = event->quit.reason_str ? QString::fromUtf8(event->quit.reason_str) : QString();
+				QMetaObject::invokeMethod(this, [this, reason, reason_str]() {
+					if(stop_requested)
+					{
+						connected = false;
+						emit ConnectedChanged();
+						emit SessionQuit(CHIAKI_QUIT_REASON_STOPPED, QString());
+						return;
+					}
+					retry_pending = true;
+					retry_quit_reason = reason;
+					retry_quit_reason_str = reason_str;
+					// SESSION_RETRY_SECONDS 单位是秒，QTimer 需要毫秒
+					QTimer::singleShot(SESSION_RETRY_SECONDS * 1000 / 3, this, &StreamSession::RetryStart);
+				}, Qt::QueuedConnection);
 				return;
 			}
 			connected = false;
@@ -2421,11 +2430,7 @@ void StreamSession::Event(ChiakiEvent *event)
 			QMetaObject::invokeMethod(this, [this, left, right, left_adj, right_adj]() {
 				for(auto controller : controllers)
 				{
-#if CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE
-					if(haptics_handheld < 1 && (controller->IsHandheld() || (sdeck && controller->IsSteamVirtualUnmasked())))
-#else
-					if(haptics_handheld < 1 && controller->IsHandheld())
-#endif
+					if(SkipHandheldHaptics(controller))
 						continue;
 					if(controller->IsDualSense() || controller->IsDualSenseEdge())
 						controller->SetRumble(left, right);
@@ -2463,7 +2468,6 @@ void StreamSession::Event(ChiakiEvent *event)
 				CHIAKI_LOGW(log.GetChiakiLog(), "Video FEC failure, retrying IDR request after send failure");
 				RequestIDR();
 			}
-			emit FecFailure();
 			break;
 		}
 		case CHIAKI_EVENT_MOTION_RESET: {
@@ -2516,9 +2520,7 @@ void StreamSession::Event(ChiakiEvent *event)
 					break;
 				}
 			}
-			uint8_t trigger_intensity = (ps5_trigger_intensity < 0) ? 0xF0 : ps5_trigger_intensity;
-			uint8_t rumble_intensity = (ps5_rumble_intensity < 0) ? 0x0F : ps5_rumble_intensity;
-			emit DualSenseIntensityChanged(trigger_intensity | rumble_intensity);
+			emit DualSenseIntensityChanged(DualSenseIntensityByte());
 			break;
 		}
 		case CHIAKI_EVENT_TRIGGER_INTENSITY: {
@@ -2541,9 +2543,7 @@ void StreamSession::Event(ChiakiEvent *event)
 					break;
 				}
 			}
-			uint8_t trigger_intensity = (ps5_trigger_intensity < 0) ? 0xF0 : ps5_trigger_intensity;
-			uint8_t rumble_intensity = (ps5_rumble_intensity < 0) ? 0x0F : ps5_rumble_intensity;
-			emit DualSenseIntensityChanged(trigger_intensity | rumble_intensity);
+			emit DualSenseIntensityChanged(DualSenseIntensityByte());
 			break;
 		}
 		case CHIAKI_EVENT_TRIGGER_EFFECTS: {
@@ -2750,12 +2750,18 @@ ChiakiErrorCode StreamSession::ConnectPsnConnection(QString duid, bool ps5)
 	ChiakiLog *log = GetChiakiLog();
 	if(ps5)
 		CHIAKI_LOGI(log, "Duid: %s", duid.toUtf8().constData());
-	size_t duid_len = duid.size();
+	const QByteArray duid_utf8 = duid.toUtf8();
+	size_t duid_len = (size_t)duid_utf8.size();
+	if(duid_len == 0 || (duid_len % 2) != 0)
+	{
+		CHIAKI_LOGE(log, "Invalid duid: must be a non-empty hex string of even length");
+		return CHIAKI_ERR_INVALID_DATA;
+	}
 	size_t duid_bytes_len = duid_len / 2;
 	size_t duid_bytes_lenr = duid_bytes_len;
-	uint8_t duid_bytes[duid_bytes_len];
-	memset(duid_bytes, 0, duid_bytes_len);
-	parse_hex(duid_bytes, &duid_bytes_lenr, duid.toUtf8().constData(), duid_len);
+	// 不用 VLA：长度由外部字符串决定
+	std::vector<uint8_t> duid_bytes(duid_bytes_len, 0);
+	parse_hex(duid_bytes.data(), &duid_bytes_lenr, duid_utf8.constData(), duid_len);
 	if(duid_bytes_len != duid_bytes_lenr)
 	{
 		CHIAKI_LOGE(log, "Couldn't convert duid string to bytes got size mismatch");
@@ -2782,7 +2788,7 @@ ChiakiErrorCode StreamSession::ConnectPsnConnection(QString duid, bool ps5)
 		return err;
 	}
 	CHIAKI_LOGI(log, ">> Created offer msg for ctrl connection");
-	err = chiaki_holepunch_session_start(holepunch_session, duid_bytes, console_type);
+	err = chiaki_holepunch_session_start(holepunch_session, duid_bytes.data(), console_type);
 	if (err != CHIAKI_ERR_SUCCESS)
 	{
 		CHIAKI_LOGE(log, "!! Failed to start session");
@@ -2820,8 +2826,13 @@ bool StreamSession::RequestIDR()
 	ChiakiErrorCode err = chiaki_session_request_idr(&session);
 	if(err == CHIAKI_ERR_SUCCESS)
 	{
-		if(session.stream_connection.video_receiver)
-			chiaki_video_receiver_set_waiting_for_idr(session.stream_connection.video_receiver, true);
+		// 与会话线程释放 video_receiver 互斥；拿不到锁时只是不标记等待 IDR（请求已发出）
+		if(chiaki_mutex_trylock(&session.stream_connection.state_mutex) == CHIAKI_ERR_SUCCESS)
+		{
+			if(session.stream_connection.video_receiver)
+				chiaki_video_receiver_set_waiting_for_idr(session.stream_connection.video_receiver, true);
+			chiaki_mutex_unlock(&session.stream_connection.state_mutex);
+		}
 		return true;
 	}
 	CHIAKI_LOGW(log.GetChiakiLog(), "StreamSession failed to request IDR frame: %s", chiaki_error_string(err));

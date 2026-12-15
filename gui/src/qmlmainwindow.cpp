@@ -1,5 +1,6 @@
 #include "qmlmainwindow.h"
 #include "qmlbackend.h"
+#include "qmlsettings.h"
 #include "qmlsvgprovider.h"
 #include "translation.h"
 #include "chiaki/log.h"
@@ -50,6 +51,7 @@ extern "C" {
 #include <QQuickRenderControl>
 #include <QQuickGraphicsDevice>
 #include <QTimer>
+#include <QDeadlineTimer>
 #include <QWaitCondition>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -68,6 +70,22 @@ extern "C" {
 #endif
 
 Q_LOGGING_CATEGORY(chiakiGui, "chiaki.gui", QtInfoMsg);
+
+// 在 obj 所属线程上同步执行 fn：同线程直接调用，否则 BlockingQueued
+template <typename Fn>
+static void runOnObjectThreadBlocking(QObject *obj, Fn &&fn)
+{
+    if (obj->thread() == QThread::currentThread())
+        fn();
+    else
+        QMetaObject::invokeMethod(obj, std::forward<Fn>(fn), Qt::BlockingQueuedConnection);
+}
+
+// (prev * 7 + sample) / 8 的指数滑动平均；prev 未初始化（<= 0）时直接取 sample
+static qint64 ema8(qint64 prev, qint64 sample)
+{
+    return prev > 0 ? ((prev * 7) + sample) / 8 : sample;
+}
 
 class TimedMutexLocker
 {
@@ -195,9 +213,10 @@ public:
         if (visible) {
             updateTransientParent();
             syncGeometry();
-            refresh();
             if (!isVisible())
                 show();
+            // refresh() 在隐藏时直接返回，所以必须在 show() 之后刷新一次
+            refresh();
             updateTransientParent();
             if (owner)
                 owner->requestActivate();
@@ -242,6 +261,9 @@ public:
 
     void refresh()
     {
+        // 浮层隐藏时跳过：这些信号在推流期间每帧都可能触发
+        if (!isVisible())
+            return;
         StreamSession *session = current_session;
         const bool hasSession = session != nullptr;
 
@@ -291,99 +313,6 @@ private:
     QLabel *packetLossValue = nullptr;
     QLabel *droppedFramesValue = nullptr;
     QLabel *lostFramesValue = nullptr;
-};
-
-class DeferredPresentPacerThread final : public QThread
-{
-public:
-    explicit DeferredPresentPacerThread(QmlMainWindow *owner) : owner(owner) {}
-    // use std instead of qt functions for microsecond waits
-
-    void arm(qint64 target_wakeup_us)
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (stopping)
-            return;
-        if (!armed || target_wakeup_us < wakeup_target_us)
-            wakeup_target_us = target_wakeup_us;
-        armed = true;
-        ++generation;
-        condition.notify_one();
-    }
-
-    void disarm()
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        armed = false;
-        ++generation;
-        condition.notify_one();
-    }
-
-    void stopThread()
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        stopping = true;
-        armed = false;
-        ++generation;
-        condition.notify_one();
-    }
-
-protected:
-    void run() override
-    {
-        std::unique_lock<std::mutex> lock(mutex);
-        while (!stopping) {
-            if (!armed) {
-                condition.wait(lock);
-                continue;
-            }
-
-            const qint64 target_wakeup_us_now = wakeup_target_us;
-            const quint64 observed_generation = generation;
-            const qint64 now_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
-            if (target_wakeup_us_now <= now_us) {
-                armed = false;
-                lock.unlock();
-                notifyWake(static_cast<qint64>(chiaki_time_now_monotonic_us()));
-                lock.lock();
-                continue;
-            }
-
-            const qint64 wait_us = target_wakeup_us_now - now_us;
-            condition.wait_for(lock, std::chrono::microseconds(wait_us),
-                [this, observed_generation, target_wakeup_us_now]() {
-                    return stopping || !armed || generation != observed_generation || wakeup_target_us != target_wakeup_us_now;
-                });
-            if (stopping)
-                break;
-            if (!armed || generation != observed_generation || wakeup_target_us != target_wakeup_us_now)
-                continue;
-
-            armed = false;
-            lock.unlock();
-            notifyWake(static_cast<qint64>(chiaki_time_now_monotonic_us()));
-            lock.lock();
-        }
-    }
-
-private:
-    void notifyWake(qint64 timer_fire_us)
-    {
-        if (!owner)
-            return;
-        QMetaObject::invokeMethod(owner, [owner = this->owner, timer_fire_us]() {
-            if (owner)
-                owner->handleDeferredPresentWake(timer_fire_us);
-        }, Qt::QueuedConnection);
-    }
-
-    QmlMainWindow *owner = nullptr;
-    std::mutex mutex;
-    std::condition_variable condition;
-    bool stopping = false;
-    bool armed = false;
-    qint64 wakeup_target_us = 0;
-    quint64 generation = 0;
 };
 
 class BufferedPlaybackPacerThread final : public QThread
@@ -611,8 +540,60 @@ private:
 
 static bool detailedVerboseTelemetryEnabled()
 {
-    return qEnvironmentVariableIntValue("CHIAKI_VERBOSE_LOG_NOISE") == 1;
+    // 每帧和每条 libplacebo 日志都会调用，环境变量只在首次调用时读取
+    static const bool enabled = qEnvironmentVariableIntValue("CHIAKI_VERBOSE_LOG_NOISE") == 1;
+    return enabled;
 }
+
+// 周期性 min/max/avg 统计窗口；线程归属/加锁由调用方负责
+struct IntervalStats
+{
+    qint64 last_log_us = 0;
+    qint64 last_sample_us = 0;
+    qint64 min_us = 0;
+    qint64 max_us = 0;
+    qint64 sum_us = 0;
+    int samples = 0;
+
+    void add(qint64 value_us)
+    {
+        if (min_us == 0 || value_us < min_us)
+            min_us = value_us;
+        if (value_us > max_us)
+            max_us = value_us;
+        sum_us += value_us;
+        samples++;
+    }
+
+    // 记录与上一次调用之间的间隔
+    void addInterval(qint64 now_us)
+    {
+        if (last_sample_us != 0)
+            add(now_us - last_sample_us);
+        last_sample_us = now_us;
+    }
+
+    qint64 avg() const { return samples > 0 ? sum_us / samples : 0; }
+
+    // 首次调用只记录起点；之后满 1 秒且有样本时返回 true
+    bool due(qint64 now_us)
+    {
+        if (last_log_us == 0) {
+            last_log_us = now_us;
+            return false;
+        }
+        return now_us - last_log_us >= 1000000 && samples > 0;
+    }
+
+    void reset(qint64 now_us)
+    {
+        last_log_us = now_us;
+        min_us = 0;
+        max_us = 0;
+        sum_us = 0;
+        samples = 0;
+    }
+};
 
 #define CHIAKI_NOISY_DEBUG() if (!detailedVerboseTelemetryEnabled()) {} else qCDebug(chiakiGui)
 
@@ -666,37 +647,15 @@ static void logTimerFireInterval(qint64 now_us)
 {
     if (!chiakiGui().isDebugEnabled())
         return;
-    static qint64 last_fire_us = 0;
-    static qint64 last_log_us = 0;
-    static qint64 min_interval_us = 0;
-    static qint64 max_interval_us = 0;
-    static qint64 sum_interval_us = 0;
-    static int samples = 0;
-
-    if (last_fire_us != 0) {
-        const qint64 interval_us = now_us - last_fire_us;
-        if (min_interval_us == 0 || interval_us < min_interval_us)
-            min_interval_us = interval_us;
-        if (interval_us > max_interval_us)
-            max_interval_us = interval_us;
-        sum_interval_us += interval_us;
-        samples++;
-    }
-    last_fire_us = now_us;
-
-    if (last_log_us == 0)
-        last_log_us = now_us;
-    else if (now_us - last_log_us >= 1000000 && samples > 0) {
+    static IntervalStats stats;
+    stats.addInterval(now_us);
+    if (stats.due(now_us)) {
         CHIAKI_NOISY_DEBUG().nospace()
-            << "[timer] interval_us min=" << min_interval_us
-            << " max=" << max_interval_us
-            << " avg=" << (sum_interval_us / samples)
-            << " samples=" << samples;
-        last_log_us = now_us;
-        min_interval_us = 0;
-        max_interval_us = 0;
-        sum_interval_us = 0;
-        samples = 0;
+            << "[timer] interval_us min=" << stats.min_us
+            << " max=" << stats.max_us
+            << " avg=" << stats.avg()
+            << " samples=" << stats.samples;
+        stats.reset(now_us);
     }
 }
 
@@ -704,37 +663,15 @@ static void logSwapInterval(qint64 now_us)
 {
     if (!chiakiGui().isDebugEnabled())
         return;
-    static qint64 last_swap_us = 0;
-    static qint64 last_log_us = 0;
-    static qint64 min_interval_us = 0;
-    static qint64 max_interval_us = 0;
-    static qint64 sum_interval_us = 0;
-    static int samples = 0;
-
-    if (last_swap_us != 0) {
-        const qint64 interval_us = now_us - last_swap_us;
-        if (min_interval_us == 0 || interval_us < min_interval_us)
-            min_interval_us = interval_us;
-        if (interval_us > max_interval_us)
-            max_interval_us = interval_us;
-        sum_interval_us += interval_us;
-        samples++;
-    }
-    last_swap_us = now_us;
-
-    if (last_log_us == 0)
-        last_log_us = now_us;
-    else if (now_us - last_log_us >= 1000000 && samples > 0) {
+    static IntervalStats stats;
+    stats.addInterval(now_us);
+    if (stats.due(now_us)) {
         CHIAKI_NOISY_DEBUG().nospace()
-            << "[swap] interval_us min=" << min_interval_us
-            << " max=" << max_interval_us
-            << " avg=" << (sum_interval_us / samples)
-            << " samples=" << samples;
-        last_log_us = now_us;
-        min_interval_us = 0;
-        max_interval_us = 0;
-        sum_interval_us = 0;
-        samples = 0;
+            << "[swap] interval_us min=" << stats.min_us
+            << " max=" << stats.max_us
+            << " avg=" << stats.avg()
+            << " samples=" << stats.samples;
+        stats.reset(now_us);
     }
 }
 
@@ -854,34 +791,6 @@ static void logPresentOutlier(const char *stage,
         << " ts_us=" << now_us;
 }
 
-static void logDeferredPresentRetry(qint64 now_us, bool render_active_now, bool render_scheduled_now, bool retry_armed)
-{
-    if (!chiakiGui().isDebugEnabled())
-        return;
-    static qint64 last_log_us = 0;
-    static int retries = 0;
-    static int armed_retries = 0;
-
-    retries++;
-    if (retry_armed)
-        armed_retries++;
-
-    if (last_log_us == 0)
-        last_log_us = now_us;
-    else if (now_us - last_log_us >= 1000000) {
-        qCDebug(chiakiGui).nospace()
-            << "[outlier] stage=deferred_present_retry"
-            << " retries=" << retries
-            << " armed_retries=" << armed_retries
-            << " render_active=" << (render_active_now ? 1 : 0)
-            << " render_scheduled=" << (render_scheduled_now ? 1 : 0)
-            << " ts_us=" << now_us;
-        last_log_us = now_us;
-        retries = 0;
-        armed_retries = 0;
-    }
-}
-
 static void logDeferredPresentDecision(qint64 now_us,
                                        qint64 target_us,
                                        qint64 target_wakeup_us,
@@ -970,63 +879,13 @@ static void logDeferredPresentDecision(qint64 now_us,
 
 // Estimated submit+swap cost (microseconds) used to compensate throttle sleeps.
 static std::atomic<long long> g_submit_swap_est_us{1500LL};
-static const long long g_submit_swap_spin_margin_us = 1500LL;
 
-static void logDeferredTimerWakeup(qint64 timer_fire_us,
-                                   qint64 target_wakeup_us,
-                                   qint64 target_us,
-                                   qint64 extra_lead_us,
-                                   bool render_active_now,
-                                   bool render_scheduled_now)
+static void updateSubmitSwapEstimate(qint64 observed_us)
 {
-    if (!chiakiGui().isDebugEnabled())
+    if (observed_us <= 0)
         return;
-    static qint64 last_log_us = 0;
-    static qint64 min_late_us = 0;
-    static qint64 max_late_us = 0;
-    static qint64 sum_late_us = 0;
-    static qint64 max_target_slack_us = 0;
-    static int blocked_samples = 0;
-    static int samples = 0;
-
-    const qint64 late_us = target_wakeup_us > 0 ? qMax<qint64>(0, timer_fire_us - target_wakeup_us) : -1;
-    const qint64 target_slack_us = target_us > 0 ? (target_us - timer_fire_us) : -1;
-
-    if (late_us >= 0) {
-        if (min_late_us == 0 || late_us < min_late_us)
-            min_late_us = late_us;
-        if (late_us > max_late_us)
-            max_late_us = late_us;
-        sum_late_us += late_us;
-    }
-    if (target_slack_us > max_target_slack_us)
-        max_target_slack_us = target_slack_us;
-    if (render_active_now || render_scheduled_now)
-        blocked_samples++;
-    samples++;
-
-    if (last_log_us == 0)
-        last_log_us = timer_fire_us;
-    else if (timer_fire_us - last_log_us >= 1000000 && samples > 0) {
-        CHIAKI_NOISY_DEBUG().nospace()
-            << "[defer] timer_wakeup"
-            << " late_us_min=" << min_late_us
-            << " late_us_max=" << max_late_us
-            << " late_us_avg=" << (samples > 0 ? (sum_late_us / samples) : 0)
-            << " blocked_samples=" << blocked_samples
-            << " extra_lead_us=" << extra_lead_us
-            << " target_slack_us_last=" << target_slack_us
-            << " target_slack_us_max=" << max_target_slack_us
-            << " target_wakeup_us_last=" << target_wakeup_us
-            << " target_us_last=" << target_us;
-        last_log_us = timer_fire_us;
-        min_late_us = 0;
-        max_late_us = 0;
-        sum_late_us = 0;
-        max_target_slack_us = 0;
-        blocked_samples = 0;
-        samples = 0;
-    }
+    const long long prev = g_submit_swap_est_us.load(std::memory_order_acquire);
+    g_submit_swap_est_us.store(static_cast<long long>(ema8(prev, observed_us)), std::memory_order_release);
 }
 
 static void logBufferedPacingStats(qint64 now_us, qint64 interval_us, qint64 delta_us, bool timer_owned_playback, bool pace_timer_active)
@@ -1146,149 +1005,51 @@ static void logLatencyStats(const char *label, qint64 delta_us)
     static QMutex stats_mutex;
     QMutexLocker locker(&stats_mutex);
 
-    static qint64 last_log_us_schedule_to_render = 0;
-    static qint64 min_us_schedule_to_render = 0;
-    static qint64 max_us_schedule_to_render = 0;
-    static qint64 sum_us_schedule_to_render = 0;
-    static int samples_schedule_to_render = 0;
-
-    static qint64 last_log_us_render_to_swap = 0;
-    static qint64 min_us_render_to_swap = 0;
-    static qint64 max_us_render_to_swap = 0;
-    static qint64 sum_us_render_to_swap = 0;
-    static int samples_render_to_swap = 0;
-
-    qint64 *last_log_us = nullptr;
-    qint64 *min_us = nullptr;
-    qint64 *max_us = nullptr;
-    qint64 *sum_us = nullptr;
-    int *samples = nullptr;
-
-    if (qstrcmp(label, "schedule_to_render") == 0) {
-        last_log_us = &last_log_us_schedule_to_render;
-        min_us = &min_us_schedule_to_render;
-        max_us = &max_us_schedule_to_render;
-        sum_us = &sum_us_schedule_to_render;
-        samples = &samples_schedule_to_render;
-    } else {
-        last_log_us = &last_log_us_render_to_swap;
-        min_us = &min_us_render_to_swap;
-        max_us = &max_us_render_to_swap;
-        sum_us = &sum_us_render_to_swap;
-        samples = &samples_render_to_swap;
-    }
+    // 原实现只区分 schedule_to_render，其余标签共用一个桶，这里保持一致
+    static IntervalStats schedule_to_render_stats;
+    static IntervalStats other_stats;
+    IntervalStats &stats = qstrcmp(label, "schedule_to_render") == 0 ? schedule_to_render_stats : other_stats;
 
     const qint64 now_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
-    if (*min_us == 0 || delta_us < *min_us)
-        *min_us = delta_us;
-    if (delta_us > *max_us)
-        *max_us = delta_us;
-    *sum_us += delta_us;
-    (*samples)++;
-
-    if (*last_log_us == 0)
-        *last_log_us = now_us;
-    else if (now_us - *last_log_us >= 1000000 && *samples > 0) {
+    stats.add(delta_us);
+    if (stats.due(now_us)) {
         CHIAKI_NOISY_DEBUG().nospace()
             << "[latency] " << label
-            << " min_us=" << *min_us
-            << " max_us=" << *max_us
-            << " avg_us=" << (*sum_us / *samples)
-            << " samples=" << *samples;
-        *last_log_us = now_us;
-        *min_us = 0;
-        *max_us = 0;
-        *sum_us = 0;
-        *samples = 0;
+            << " min_us=" << stats.min_us
+            << " max_us=" << stats.max_us
+            << " avg_us=" << stats.avg()
+            << " samples=" << stats.samples;
+        stats.reset(now_us);
+    }
+}
+
+// [latency] <tag> min/max/avg 周期日志的共用实现
+static void logLatencyWindow(IntervalStats &stats, const char *tag, qint64 now_us, qint64 delta_us)
+{
+    if (!chiakiGui().isDebugEnabled())
+        return;
+    stats.add(delta_us);
+    if (stats.due(now_us)) {
+        CHIAKI_NOISY_DEBUG().nospace()
+            << "[latency] " << tag
+            << " min_us=" << stats.min_us
+            << " max_us=" << stats.max_us
+            << " avg_us=" << stats.avg()
+            << " samples=" << stats.samples;
+        stats.reset(now_us);
     }
 }
 
 static void logScheduleToUpdateStats(qint64 now_us, qint64 delta_us)
 {
-    if (!chiakiGui().isDebugEnabled())
-        return;
-    static qint64 last_log_us = 0;
-    static qint64 min_us = 0;
-    static qint64 max_us = 0;
-    static qint64 sum_us = 0;
-    static int samples = 0;
-
-    if (min_us == 0 || delta_us < min_us)
-        min_us = delta_us;
-    if (delta_us > max_us)
-        max_us = delta_us;
-    sum_us += delta_us;
-    samples++;
-
-    if (last_log_us == 0)
-        last_log_us = now_us;
-    else if (now_us - last_log_us >= 1000000 && samples > 0) {
-        CHIAKI_NOISY_DEBUG().nospace()
-            << "[latency] schedule_to_update min_us=" << min_us
-            << " max_us=" << max_us
-            << " avg_us=" << (sum_us / samples)
-            << " samples=" << samples;
-        last_log_us = now_us;
-        min_us = 0;
-        max_us = 0;
-        sum_us = 0;
-        samples = 0;
-    }
+    static IntervalStats stats;
+    logLatencyWindow(stats, "schedule_to_update", now_us, delta_us);
 }
 
 static void logUpdateToRenderStats(qint64 now_us, qint64 delta_us)
 {
-    if (!chiakiGui().isDebugEnabled())
-        return;
-    static qint64 last_log_us = 0;
-    static qint64 min_us = 0;
-    static qint64 max_us = 0;
-    static qint64 sum_us = 0;
-    static int samples = 0;
-
-    if (min_us == 0 || delta_us < min_us)
-        min_us = delta_us;
-    if (delta_us > max_us)
-        max_us = delta_us;
-    sum_us += delta_us;
-    samples++;
-
-    if (last_log_us == 0)
-        last_log_us = now_us;
-    else if (now_us - last_log_us >= 1000000 && samples > 0) {
-        CHIAKI_NOISY_DEBUG().nospace()
-            << "[latency] update_to_render min_us=" << min_us
-            << " max_us=" << max_us
-            << " avg_us=" << (sum_us / samples)
-            << " samples=" << samples;
-        last_log_us = now_us;
-        min_us = 0;
-        max_us = 0;
-        sum_us = 0;
-        samples = 0;
-    }
-}
-
-static void logRenderPendingStats(qint64 now_us, const char *reason, bool render_active_now, int pending_during_cycle, qint64 swap_age_us)
-{
-    if (!chiakiGui().isDebugEnabled())
-        return;
-    static qint64 last_log_us = 0;
-    static int pending_count = 0;
-
-    pending_count++;
-    if (last_log_us == 0)
-        last_log_us = now_us;
-    else if (now_us - last_log_us >= 1000000) {
-        CHIAKI_NOISY_DEBUG().nospace()
-            << "[latency] render_pending count=" << pending_count
-            << " reason=" << reason
-            << " render_active=" << render_active_now
-            << " pending_during_cycle=" << pending_during_cycle
-            << " swap_age_us=" << swap_age_us;
-        last_log_us = now_us;
-        pending_count = 0;
-    }
+    static IntervalStats stats;
+    logLatencyWindow(stats, "update_to_render", now_us, delta_us);
 }
 
 static void logPendingFrameLifecycle(const char *stage, double pts, float duration, qint64 age_us, qint64 idle_gap_us, int queue_depth, int depth_limit, bool render_active_now, bool has_capacity)
@@ -1625,351 +1386,68 @@ static void logRenderHandoffStats(qint64 now_us,
 
 static void logRenderQueueUpdateStats(qint64 now_us, qint64 delta_us)
 {
-    if (!chiakiGui().isDebugEnabled())
-        return;
-    static qint64 last_log_us = 0;
-    static qint64 min_us = 0;
-    static qint64 max_us = 0;
-    static qint64 sum_us = 0;
-    static int samples = 0;
-
-    if (min_us == 0 || delta_us < min_us)
-        min_us = delta_us;
-    if (delta_us > max_us)
-        max_us = delta_us;
-    sum_us += delta_us;
-    samples++;
-
-    if (last_log_us == 0)
-        last_log_us = now_us;
-    else if (now_us - last_log_us >= 1000000 && samples > 0) {
-        CHIAKI_NOISY_DEBUG().nospace()
-            << "[latency] render_queue_update min_us=" << min_us
-            << " max_us=" << max_us
-            << " avg_us=" << (sum_us / samples)
-            << " samples=" << samples;
-        last_log_us = now_us;
-        min_us = 0;
-        max_us = 0;
-        sum_us = 0;
-        samples = 0;
-    }
+    static IntervalStats stats;
+    logLatencyWindow(stats, "render_queue_update", now_us, delta_us);
 }
 
 static void logQuickRenderStats(qint64 now_us, qint64 delta_us)
 {
-    if (!chiakiGui().isDebugEnabled())
-        return;
-    static qint64 last_log_us = 0;
-    static qint64 min_us = 0;
-    static qint64 max_us = 0;
-    static qint64 sum_us = 0;
-    static int samples = 0;
-
-    if (min_us == 0 || delta_us < min_us)
-        min_us = delta_us;
-    if (delta_us > max_us)
-        max_us = delta_us;
-    sum_us += delta_us;
-    samples++;
-
-    if (last_log_us == 0)
-        last_log_us = now_us;
-    else if (now_us - last_log_us >= 1000000 && samples > 0) {
-        CHIAKI_NOISY_DEBUG().nospace()
-            << "[latency] quick_render_work min_us=" << min_us
-            << " max_us=" << max_us
-            << " avg_us=" << (sum_us / samples)
-            << " samples=" << samples;
-        last_log_us = now_us;
-        min_us = 0;
-        max_us = 0;
-        sum_us = 0;
-        samples = 0;
-    }
+    static IntervalStats stats;
+    logLatencyWindow(stats, "quick_render_work", now_us, delta_us);
 }
 
 static void logQuickBeginFrameStats(qint64 now_us, qint64 delta_us)
 {
-    if (!chiakiGui().isDebugEnabled())
-        return;
-    static qint64 last_log_us = 0;
-    static qint64 min_us = 0;
-    static qint64 max_us = 0;
-    static qint64 sum_us = 0;
-    static int samples = 0;
-
-    if (min_us == 0 || delta_us < min_us)
-        min_us = delta_us;
-    if (delta_us > max_us)
-        max_us = delta_us;
-    sum_us += delta_us;
-    samples++;
-
-    if (last_log_us == 0)
-        last_log_us = now_us;
-    else if (now_us - last_log_us >= 1000000 && samples > 0) {
-        CHIAKI_NOISY_DEBUG().nospace()
-            << "[latency] quick_begin_frame min_us=" << min_us
-            << " max_us=" << max_us
-            << " avg_us=" << (sum_us / samples)
-            << " samples=" << samples;
-        last_log_us = now_us;
-        min_us = 0;
-        max_us = 0;
-        sum_us = 0;
-        samples = 0;
-    }
+    static IntervalStats stats;
+    logLatencyWindow(stats, "quick_begin_frame", now_us, delta_us);
 }
 
 static void logQuickBeginHoldStats(qint64 now_us, qint64 delta_us)
 {
-    if (!chiakiGui().isDebugEnabled())
-        return;
-    static qint64 last_log_us = 0;
-    static qint64 min_us = 0;
-    static qint64 max_us = 0;
-    static qint64 sum_us = 0;
-    static int samples = 0;
-
-    if (min_us == 0 || delta_us < min_us)
-        min_us = delta_us;
-    if (delta_us > max_us)
-        max_us = delta_us;
-    sum_us += delta_us;
-    samples++;
-
-    if (last_log_us == 0)
-        last_log_us = now_us;
-    else if (now_us - last_log_us >= 1000000 && samples > 0) {
-        CHIAKI_NOISY_DEBUG().nospace()
-            << "[latency] quick_begin_hold min_us=" << min_us
-            << " max_us=" << max_us
-            << " avg_us=" << (sum_us / samples)
-            << " samples=" << samples;
-        last_log_us = now_us;
-        min_us = 0;
-        max_us = 0;
-        sum_us = 0;
-        samples = 0;
-    }
+    static IntervalStats stats;
+    logLatencyWindow(stats, "quick_begin_hold", now_us, delta_us);
 }
 
 static void logQuickBeginWaitStats(qint64 now_us, qint64 delta_us)
 {
-    static qint64 last_log_us = 0;
-    static qint64 min_us = 0;
-    static qint64 max_us = 0;
-    static qint64 sum_us = 0;
-    static int samples = 0;
-
-    if (min_us == 0 || delta_us < min_us)
-        min_us = delta_us;
-    if (delta_us > max_us)
-        max_us = delta_us;
-    sum_us += delta_us;
-    samples++;
-
-    if (last_log_us == 0)
-        last_log_us = now_us;
-    else if (now_us - last_log_us >= 1000000 && samples > 0) {
-        CHIAKI_NOISY_DEBUG().nospace()
-            << "[latency] quick_begin_wait min_us=" << min_us
-            << " max_us=" << max_us
-            << " avg_us=" << (sum_us / samples)
-            << " samples=" << samples;
-        last_log_us = now_us;
-        min_us = 0;
-        max_us = 0;
-        sum_us = 0;
-        samples = 0;
-    }
+    static IntervalStats stats;
+    logLatencyWindow(stats, "quick_begin_wait", now_us, delta_us);
 }
 
 static void logQuickBeginQtStats(qint64 now_us, qint64 delta_us)
 {
-    static qint64 last_log_us = 0;
-    static qint64 min_us = 0;
-    static qint64 max_us = 0;
-    static qint64 sum_us = 0;
-    static int samples = 0;
-
-    if (min_us == 0 || delta_us < min_us)
-        min_us = delta_us;
-    if (delta_us > max_us)
-        max_us = delta_us;
-    sum_us += delta_us;
-    samples++;
-
-    if (last_log_us == 0)
-        last_log_us = now_us;
-    else if (now_us - last_log_us >= 1000000 && samples > 0) {
-        CHIAKI_NOISY_DEBUG().nospace()
-            << "[latency] quick_begin_qt min_us=" << min_us
-            << " max_us=" << max_us
-            << " avg_us=" << (sum_us / samples)
-            << " samples=" << samples;
-        last_log_us = now_us;
-        min_us = 0;
-        max_us = 0;
-        sum_us = 0;
-        samples = 0;
-    }
+    static IntervalStats stats;
+    logLatencyWindow(stats, "quick_begin_qt", now_us, delta_us);
 }
 
 static void logQuickEndFrameStats(qint64 now_us, qint64 delta_us)
 {
-    static qint64 last_log_us = 0;
-    static qint64 min_us = 0;
-    static qint64 max_us = 0;
-    static qint64 sum_us = 0;
-    static int samples = 0;
-
-    if (min_us == 0 || delta_us < min_us)
-        min_us = delta_us;
-    if (delta_us > max_us)
-        max_us = delta_us;
-    sum_us += delta_us;
-    samples++;
-
-    if (last_log_us == 0)
-        last_log_us = now_us;
-    else if (now_us - last_log_us >= 1000000 && samples > 0) {
-        CHIAKI_NOISY_DEBUG().nospace()
-            << "[latency] quick_end_frame min_us=" << min_us
-            << " max_us=" << max_us
-            << " avg_us=" << (sum_us / samples)
-            << " samples=" << samples;
-        last_log_us = now_us;
-        min_us = 0;
-        max_us = 0;
-        sum_us = 0;
-        samples = 0;
-    }
+    static IntervalStats stats;
+    logLatencyWindow(stats, "quick_end_frame", now_us, delta_us);
 }
 
 static void logQuickEndQtStats(qint64 now_us, qint64 delta_us)
 {
-    static qint64 last_log_us = 0;
-    static qint64 min_us = 0;
-    static qint64 max_us = 0;
-    static qint64 sum_us = 0;
-    static int samples = 0;
-
-    if (min_us == 0 || delta_us < min_us)
-        min_us = delta_us;
-    if (delta_us > max_us)
-        max_us = delta_us;
-    sum_us += delta_us;
-    samples++;
-
-    if (last_log_us == 0)
-        last_log_us = now_us;
-    else if (now_us - last_log_us >= 1000000 && samples > 0) {
-        CHIAKI_NOISY_DEBUG().nospace()
-            << "[latency] quick_end_qt min_us=" << min_us
-            << " max_us=" << max_us
-            << " avg_us=" << (sum_us / samples)
-            << " samples=" << samples;
-        last_log_us = now_us;
-        min_us = 0;
-        max_us = 0;
-        sum_us = 0;
-        samples = 0;
-    }
+    static IntervalStats stats;
+    logLatencyWindow(stats, "quick_end_qt", now_us, delta_us);
 }
 
 static void logQuickReleaseStats(qint64 now_us, qint64 delta_us)
 {
-    static qint64 last_log_us = 0;
-    static qint64 min_us = 0;
-    static qint64 max_us = 0;
-    static qint64 sum_us = 0;
-    static int samples = 0;
-
-    if (min_us == 0 || delta_us < min_us)
-        min_us = delta_us;
-    if (delta_us > max_us)
-        max_us = delta_us;
-    sum_us += delta_us;
-    samples++;
-
-    if (last_log_us == 0)
-        last_log_us = now_us;
-    else if (now_us - last_log_us >= 1000000 && samples > 0) {
-        CHIAKI_NOISY_DEBUG().nospace()
-            << "[latency] quick_release min_us=" << min_us
-            << " max_us=" << max_us
-            << " avg_us=" << (sum_us / samples)
-            << " samples=" << samples;
-        last_log_us = now_us;
-        min_us = 0;
-        max_us = 0;
-        sum_us = 0;
-        samples = 0;
-    }
+    static IntervalStats stats;
+    logLatencyWindow(stats, "quick_release", now_us, delta_us);
 }
 
 static void logSwapToStartGapStats(qint64 now_us, qint64 delta_us)
 {
-    static qint64 last_log_us = 0;
-    static qint64 min_us = 0;
-    static qint64 max_us = 0;
-    static qint64 sum_us = 0;
-    static int samples = 0;
-
-    if (min_us == 0 || delta_us < min_us)
-        min_us = delta_us;
-    if (delta_us > max_us)
-        max_us = delta_us;
-    sum_us += delta_us;
-    samples++;
-
-    if (last_log_us == 0)
-        last_log_us = now_us;
-    else if (now_us - last_log_us >= 1000000 && samples > 0) {
-        CHIAKI_NOISY_DEBUG().nospace()
-            << "[latency] swap_to_start_gap min_us=" << min_us
-            << " max_us=" << max_us
-            << " avg_us=" << (sum_us / samples)
-            << " samples=" << samples;
-        last_log_us = now_us;
-        min_us = 0;
-        max_us = 0;
-        sum_us = 0;
-        samples = 0;
-    }
+    static IntervalStats stats;
+    logLatencyWindow(stats, "swap_to_start_gap", now_us, delta_us);
 }
 
 static void logRenderSetupStats(qint64 now_us, qint64 delta_us)
 {
-    static qint64 last_log_us = 0;
-    static qint64 min_us = 0;
-    static qint64 max_us = 0;
-    static qint64 sum_us = 0;
-    static int samples = 0;
-
-    if (min_us == 0 || delta_us < min_us)
-        min_us = delta_us;
-    if (delta_us > max_us)
-        max_us = delta_us;
-    sum_us += delta_us;
-    samples++;
-
-    if (last_log_us == 0)
-        last_log_us = now_us;
-    else if (now_us - last_log_us >= 1000000 && samples > 0) {
-        CHIAKI_NOISY_DEBUG().nospace()
-            << "[latency] render_setup min_us=" << min_us
-            << " max_us=" << max_us
-            << " avg_us=" << (sum_us / samples)
-            << " samples=" << samples;
-        last_log_us = now_us;
-        min_us = 0;
-        max_us = 0;
-        sum_us = 0;
-        samples = 0;
-    }
+    static IntervalStats stats;
+    logLatencyWindow(stats, "render_setup", now_us, delta_us);
 }
 
 static void logDroppedFrameReason(const char *reason, qint64 now_us, double pts, const char *detail = nullptr)
@@ -1980,121 +1458,6 @@ static void logDroppedFrameReason(const char *reason, qint64 now_us, double pts,
         << " pts=" << pts
         << (detail ? " detail=" : "")
         << (detail ? detail : "");
-}
-
-static const char *updateRequestReasonName(int reason)
-{
-    switch (static_cast<QmlMainWindow::UpdateRequestReason>(reason)) {
-    case QmlMainWindow::UpdateRequestReason::SceneChanged:
-        return "scene_changed";
-    case QmlMainWindow::UpdateRequestReason::RenderRequested:
-        return "render_requested";
-    case QmlMainWindow::UpdateRequestReason::Timer:
-        return "timer";
-    case QmlMainWindow::UpdateRequestReason::QueueStoredFrame:
-        return "queue_stored_frame";
-    case QmlMainWindow::UpdateRequestReason::QueueReset:
-        return "queue_reset";
-    case QmlMainWindow::UpdateRequestReason::PendingFrame:
-        return "pending_frame";
-    case QmlMainWindow::UpdateRequestReason::Replay:
-        return "replay";
-    case QmlMainWindow::UpdateRequestReason::PlaceboReset:
-        return "placebo_reset";
-    case QmlMainWindow::UpdateRequestReason::FinalizePending:
-        return "finalize_pending";
-    case QmlMainWindow::UpdateRequestReason::NoSwapchain:
-        return "no_swapchain";
-    case QmlMainWindow::UpdateRequestReason::VSync:
-        return "vsync";
-    case QmlMainWindow::UpdateRequestReason::Unknown:
-    default:
-        return "unknown";
-    }
-}
-
-[[maybe_unused]] static void logUpdateRequestReasonStats(int reason)
-{
-    static qint64 last_log_us = 0;
-    static std::array<int, 11> blocked_counts{};
-    static int total_blocked = 0;
-
-    const int idx = static_cast<int>(reason);
-    if (idx >= 0 && idx < static_cast<int>(blocked_counts.size())) {
-        blocked_counts[idx]++;
-        total_blocked++;
-    }
-
-    const qint64 now_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
-    if (last_log_us == 0) {
-        last_log_us = now_us;
-        return;
-    }
-    if (now_us - last_log_us < 1000000)
-        return;
-
-    CHIAKI_NOISY_DEBUG().nospace()
-        << "[latency] update_blocked total=" << total_blocked
-        << " scene_changed=" << blocked_counts[static_cast<int>(QmlMainWindow::UpdateRequestReason::SceneChanged)]
-        << " render_requested=" << blocked_counts[static_cast<int>(QmlMainWindow::UpdateRequestReason::RenderRequested)]
-        << " timer=" << blocked_counts[static_cast<int>(QmlMainWindow::UpdateRequestReason::Timer)]
-        << " queue_stored_frame=" << blocked_counts[static_cast<int>(QmlMainWindow::UpdateRequestReason::QueueStoredFrame)]
-        << " queue_reset=" << blocked_counts[static_cast<int>(QmlMainWindow::UpdateRequestReason::QueueReset)]
-        << " pending_frame=" << blocked_counts[static_cast<int>(QmlMainWindow::UpdateRequestReason::PendingFrame)]
-        << " replay=" << blocked_counts[static_cast<int>(QmlMainWindow::UpdateRequestReason::Replay)]
-        << " placebo_reset=" << blocked_counts[static_cast<int>(QmlMainWindow::UpdateRequestReason::PlaceboReset)]
-        << " finalize_pending=" << blocked_counts[static_cast<int>(QmlMainWindow::UpdateRequestReason::FinalizePending)]
-        << " no_swapchain=" << blocked_counts[static_cast<int>(QmlMainWindow::UpdateRequestReason::NoSwapchain)]
-        << " vsync=" << blocked_counts[static_cast<int>(QmlMainWindow::UpdateRequestReason::VSync)]
-        << " unknown=" << blocked_counts[static_cast<int>(QmlMainWindow::UpdateRequestReason::Unknown)];
-
-    blocked_counts.fill(0);
-    total_blocked = 0;
-    last_log_us = now_us;
-}
-
-static void logRenderRequestedSignalStats(bool render_scheduled_now, bool render_active_now, bool quick_need_render_now)
-{
-    static qint64 last_log_us = 0;
-    static int total = 0;
-    static int while_scheduled = 0;
-    static int while_active = 0;
-    static int while_both = 0;
-    static int while_idle = 0;
-
-    total++;
-    if (render_scheduled_now && render_active_now)
-        while_both++;
-    else if (render_scheduled_now)
-        while_scheduled++;
-    else if (render_active_now)
-        while_active++;
-    else
-        while_idle++;
-
-    Q_UNUSED(quick_need_render_now);
-
-    const qint64 now_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
-    if (last_log_us == 0) {
-        last_log_us = now_us;
-        return;
-    }
-    if (now_us - last_log_us < 1000000)
-        return;
-
-    CHIAKI_NOISY_DEBUG().nospace()
-        << "[latency] render_requested_signal total=" << total
-        << " while_scheduled=" << while_scheduled
-        << " while_active=" << while_active
-        << " while_both=" << while_both
-        << " while_idle=" << while_idle;
-
-    total = 0;
-    while_scheduled = 0;
-    while_active = 0;
-    while_both = 0;
-    while_idle = 0;
-    last_log_us = now_us;
 }
 
 static void detectOpenGLGpuVendor(QmlMainWindow *window)
@@ -2180,7 +1543,6 @@ static void placebo_log_cb(void *user, pl_log_level level, const char *msg)
             return;
     }
 
-    ChiakiLogLevel chiaki_level;
     switch (level) {
     case PL_LOG_NONE:
     case PL_LOG_TRACE:
@@ -2223,7 +1585,7 @@ static bool map_frame(pl_gpu gpu, pl_tex *tex,
     if (!ok) {
         fprintf(stderr, "Failed mapping AVFrame!\n");
         qCWarning(chiakiGui) << "Failed to map AVFrame to Placebo frame!";
-        if(q->getBackend() && q->getBackend()->zeroCopy())
+        if(q && q->getBackend() && q->getBackend()->zeroCopy())
         {
             qCInfo(chiakiGui) << "Mapping frame failed, trying without zero copy!";
             q->getBackend()->disableZeroCopy();
@@ -2258,16 +1620,40 @@ static void discard_frame(const struct pl_source_frame *src)
         av_frame_free(&frame);
         return;
     }
-    const qint64 now_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
     QmlMainWindow *q = frame ? reinterpret_cast<QmlMainWindow *>(frame->opaque) : nullptr;
-    const QString detail = q ? q->describePlaceboDiscardReason(now_us)
-                             : QStringLiteral("cause=owner_missing");
-    const QByteArray detail_utf8 = detail.toUtf8();
-    logDroppedFrameReason("placebo_discard", now_us, src->pts, detail_utf8.constData());
+    // pl_queue_reset 会对尚未映射的帧调用 discard；这是主动清队列，不算丢帧
+    if (q && q->isPlaceboQueueResetting()) {
+        av_frame_free(&frame);
+        return;
+    }
+    const qint64 now_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
     if (q)
         q->increaseDroppedFrames();
+
+    // 逐帧明细只在 debug 下输出；info 级别每秒最多汇总一条
+    static std::atomic<int> discards_since_log{0};
+    static std::atomic<qint64> last_summary_us{0};
+    const int discard_count = discards_since_log.fetch_add(1, std::memory_order_relaxed) + 1;
+    qint64 last_us = last_summary_us.load(std::memory_order_relaxed);
+    const bool summary_due = (last_us == 0 || now_us - last_us >= 1000000) &&
+        last_summary_us.compare_exchange_strong(last_us, now_us, std::memory_order_relaxed);
+    if (summary_due || chiakiGui().isDebugEnabled()) {
+        const QString detail = q ? q->describePlaceboDiscardReason(now_us)
+                                 : QStringLiteral("cause=owner_missing");
+        const QByteArray detail_utf8 = detail.toUtf8();
+        if (summary_due) {
+            discards_since_log.fetch_sub(discard_count, std::memory_order_relaxed);
+            qCInfo(chiakiGui).nospace()
+                << "[drop] reason=placebo_discard count=" << discard_count
+                << " last_pts=" << src->pts
+                << " detail=" << detail_utf8.constData();
+        } else {
+            qCDebug(chiakiGui).nospace()
+                << "[drop] reason=placebo_discard pts=" << src->pts
+                << " detail=" << detail_utf8.constData();
+        }
+    }
     av_frame_free(&frame);
-    qCInfo(chiakiGui) << "Dropped frame with PTS" << src->pts;
 }
 
 static void discard_snapshot_frame(const struct pl_source_frame *src)
@@ -2417,12 +1803,6 @@ static QString shader_cache_path()
 }
 
 
-static const char *render_params_path()
-{
-    static QString path = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation) + "/Chiaki/pl_render_params.conf";
-    return qPrintable(path);
-}
-
 static const struct pl_hook *load_mpv_hook(pl_gpu gpu, const QString &path)
 {
     QFile file(path);
@@ -2478,6 +1858,51 @@ static const struct pl_hook *select_spatial_hook(QmlMainWindow::VideoPreset pres
         }
     default:
         return nullptr;
+    }
+}
+
+// hint 与 target_frame 共用的显示目标覆盖（R5）。
+// fill_unset_only 为 true 时 peak/contrast 只填补尚未设置的 max_luma/min_luma
+static void applyDisplayTargetOverrides(struct pl_color_space *csp,
+                                        int target_trc,
+                                        int target_prim,
+                                        int target_peak,
+                                        int target_contrast,
+                                        float default_min_luma,
+                                        bool fill_unset_only)
+{
+    if (target_trc)
+        csp->transfer = static_cast<pl_color_transfer>(target_trc);
+
+    if (target_prim) {
+        csp->primaries = static_cast<pl_color_primaries>(target_prim);
+        csp->hdr.prim = *pl_raw_primaries_get(csp->primaries);
+    }
+
+    if (target_peak && (!fill_unset_only || !csp->hdr.max_luma))
+        csp->hdr.max_luma = target_peak;
+
+    if (fill_unset_only && csp->hdr.min_luma)
+        return;
+
+    switch (target_contrast) {
+    case -1:
+        csp->hdr.min_luma = 1e-7;
+        break;
+    case 0:
+        csp->hdr.min_luma = default_min_luma;
+        break;
+    default: {
+        // Infer max_luma for current pl_color_space
+        struct pl_nominal_luma_params luma_params = {};
+        luma_params.color = csp;
+        luma_params.metadata = PL_HDR_METADATA_HDR10;
+        luma_params.scaling = PL_HDR_NITS;
+        luma_params.out_max = &csp->hdr.max_luma;
+        pl_color_space_nominal_luma_ex(&luma_params);
+        csp->hdr.min_luma = csp->hdr.max_luma / (float)target_contrast;
+        break;
+    }
     }
 }
 
@@ -2540,7 +1965,6 @@ QmlMainWindow::QmlMainWindow(const StreamSessionConnectInfo &connect_info)
     , settings(connect_info.settings)
 {
     direct_stream = true;
-    emit directStreamChanged();
     init(connect_info.settings);
     backend->createSession(connect_info);
 
@@ -2578,12 +2002,6 @@ QmlMainWindow::~QmlMainWindow()
         delete buffered_pace_thread;
         buffered_pace_thread = nullptr;
     }
-    if (present_pace_thread) {
-        present_pace_thread->stopThread();
-        present_pace_thread->wait();
-        delete present_pace_thread;
-        present_pace_thread = nullptr;
-    }
     if (deferred_swap_thread) {
         deferred_swap_thread->stopThread();
         deferred_swap_thread->wait();
@@ -2600,24 +2018,12 @@ QmlMainWindow::~QmlMainWindow()
     if (isOpenGlBackend && quick_window)
         quick_window->setRenderTarget(QQuickRenderTarget());
 
-#ifndef Q_OS_MACOS
+    // 场景图资源必须在渲染线程上释放完，再让渲染线程退出（各平台相同）
+    runOnObjectThreadBlocking(quick_render, [this]() { quick_render->invalidate(); });
     if (owns_render_thread) {
-        QMetaObject::invokeMethod(quick_render, &QQuickRenderControl::invalidate);
         render_thread->quit();
         render_thread->wait();
-    } else {
-        quick_render->invalidate();
     }
-#else
-    // On macOS, we still need to invalidate to prevent leaks
-    if (owns_render_thread) {
-        QMetaObject::invokeMethod(quick_render, &QQuickRenderControl::invalidate);
-        render_thread->quit();
-        render_thread->wait();
-    } else {
-        quick_render->invalidate();
-    }
-#endif
 
     if (pl_gpu gpu = placeboGpu()) {
         pl_unmap_avframe(gpu, &direct_frame);
@@ -2636,11 +2042,7 @@ QmlMainWindow::~QmlMainWindow()
     av_frame_free(&direct_pending_frame);
     {
         QMutexLocker locker(&reset_seed_mutex);
-        if (reset_seed_frame)
-            av_frame_free(&reset_seed_frame);
-        reset_seed_pts = 0.0;
-        reset_seed_duration = 0.0f;
-        reset_seed_generation = 0;
+        clearResetSeedLocked();
     }
     clearSnapshotFrame();
 
@@ -2668,8 +2070,11 @@ QmlMainWindow::~QmlMainWindow()
     delete quick_window;
     // calls invalidate here if not already called
     delete quick_render;
-    if (owns_render_thread)
-        delete render_thread->parent();
+    if (owns_render_thread) {
+        // render_thread 没有 parent，已在上面 quit()+wait()，直接释放
+        delete render_thread;
+        render_thread = nullptr;
+    }
     delete qml_engine;
 
     FILE *file = fopen(qPrintable(shader_cache_path()), "wb");
@@ -2816,14 +2221,11 @@ void QmlMainWindow::setOverlayInteractionActive(bool active)
 
 void QmlMainWindow::setStatsOverlayActive(bool active)
 {
-    const bool previous = stats_overlay_visible;
     stats_overlay_visible = active;
     if (stats_overlay_widget)
         stats_overlay_widget->setOverlayVisible(active);
     if (active)
         updateStatsOverlayGeometry();
-    if (previous != stats_overlay_visible)
-        emit statsOverlayActiveChanged();
 }
 
 void QmlMainWindow::noteLoadingTransitionComplete()
@@ -2886,6 +2288,39 @@ void QmlMainWindow::setSettings(Settings *new_settings)
     else
         QGuiApplication::setApplicationDisplayName(QString("chiaki-ng:%1").arg(profile));
     this->setTitle(QGuiApplication::applicationDisplayName());
+    refreshRenderSettingsCache();
+}
+
+void QmlMainWindow::refreshRenderSettingsCache()
+{
+    Q_ASSERT(QThread::currentThread() == QGuiApplication::instance()->thread());
+    RenderSettingsCache cache;
+    QMap<QString, QString> placebo_values;
+    if (settings) {
+        cache.has_settings = true;
+        cache.upscaler = settings->GetPlaceboUpscaler();
+        cache.frame_mixer = settings->GetPlaceboFrameMixer();
+        cache.target_trc = settings->GetDisplayTargetTrc();
+        cache.target_prim = settings->GetDisplayTargetPrim();
+        cache.target_peak = settings->GetDisplayTargetPeak();
+        cache.target_contrast = settings->GetDisplayTargetContrast();
+        placebo_values = settings->GetPlaceboValues();
+    }
+    QMutexLocker locker(&render_settings_mutex);
+    render_settings_cache = cache;
+    render_placebo_values_cache = placebo_values;
+}
+
+QmlMainWindow::RenderSettingsCache QmlMainWindow::renderSettingsSnapshot() const
+{
+    QMutexLocker locker(&render_settings_mutex);
+    return render_settings_cache;
+}
+
+QMap<QString, QString> QmlMainWindow::renderPlaceboValuesSnapshot() const
+{
+    QMutexLocker locker(&render_settings_mutex);
+    return render_placebo_values_cache;
 }
 
 void QmlMainWindow::show()
@@ -2934,12 +2369,12 @@ constexpr int kDefaultQueueDepthLimit = 2;
 
 constexpr double kPtsStaleMarginS = 0.0005; // 500 µs
 
-static const struct pl_filter_config *frame_mixer_config(Settings *settings)
+static const struct pl_filter_config *frame_mixer_config(bool has_settings, PlaceboFrameMixer frame_mixer)
 {
-    if (!settings)
+    if (!has_settings)
         return pl_find_filter_config("oversample", PL_FILTER_FRAME_MIXING);
 
-    switch (settings->GetPlaceboFrameMixer()) {
+    switch (frame_mixer) {
     case PlaceboFrameMixer::None:
         return nullptr;
     case PlaceboFrameMixer::Oversample:
@@ -2957,51 +2392,23 @@ static const struct pl_filter_config *frame_mixer_config(Settings *settings)
 
 }
 
-const struct pl_filter_config *QmlMainWindow::effectiveFrameMixerConfig(const struct pl_render_params *render_params) const
+const struct pl_filter_config *QmlMainWindow::effectiveFrameMixerConfig() const
 {
+    // 各 VideoPreset 的结果相同，只取决于 frame mixer 设置
     if (bypass_frame_queue)
         return nullptr;
-    Q_UNUSED(render_params);
-
-    switch (video_preset) {
-    case VideoPreset::Fast:
-        return frame_mixer_config(settings);
-    case VideoPreset::Custom: {
-        return frame_mixer_config(settings);
-    }
-    case VideoPreset::Default:
-    case VideoPreset::HighQuality:
-    case VideoPreset::HighQualitySpatial:
-    case VideoPreset::HighQualityAdvancedSpatial:
-        return frame_mixer_config(settings);
-    }
-
-    return frame_mixer_config(settings);
+    const RenderSettingsCache cache = renderSettingsSnapshot();
+    return frame_mixer_config(cache.has_settings, cache.frame_mixer);
 }
 
-bool QmlMainWindow::effectiveFrameMixerEnabled(const struct pl_render_params *render_params) const
+bool QmlMainWindow::effectiveFrameMixerEnabled() const
 {
-    return effectiveFrameMixerConfig(render_params) != nullptr;
+    return effectiveFrameMixerConfig() != nullptr;
 }
 
 bool QmlMainWindow::configuredFrameMixerEnabledForScheduling() const
 {
-    if (bypass_frame_queue)
-        return false;
-    switch (video_preset) {
-    case VideoPreset::Fast:
-        return frame_mixer_config(settings) != nullptr;
-    case VideoPreset::Custom: {
-        return frame_mixer_config(settings) != nullptr;
-    }
-    case VideoPreset::Default:
-    case VideoPreset::HighQuality:
-    case VideoPreset::HighQualitySpatial:
-    case VideoPreset::HighQualityAdvancedSpatial:
-        return frame_mixer_config(settings) != nullptr;
-    }
-
-    return frame_mixer_config(settings) != nullptr;
+    return effectiveFrameMixerConfig() != nullptr;
 }
 
 void QmlMainWindow::presentFrame(ChiakiFfmpegFrame frame, int32_t frames_lost, qint64 decoder_delivery_us)
@@ -3116,8 +2523,7 @@ void QmlMainWindow::presentFrame(ChiakiFfmpegFrame frame, int32_t frames_lost, q
             }
         } else if (queue_pts_origin < 0.0 || frame.pts + 1e-6 < queue_pts_origin) {
             logPtsRollback("presentFrame/rollback", frame.pts, queue_pts_origin, false, frame.duration * 1000.0);
-            pl_queue_reset(placebo_queue);
-            placebo_queue_resets++;
+            resetPlaceboQueueLocked();
             queue_rollback_pending = false;
             resetQueueDepthTracking();
             ts_start = 0;
@@ -3192,6 +2598,7 @@ void QmlMainWindow::presentFrame(ChiakiFfmpegFrame frame, int32_t frames_lost, q
     bool promote_eligible_snapshot = false;
     bool has_capacity_snapshot = false;
     qint64 idle_gap_us_snapshot = -1;
+    AVFrame *queued_frame_ref = nullptr;
     {
         QMutexLocker locker(&placebo_state_mutex);
         const int depth = pl_queue_num_frames(placebo_queue);
@@ -3232,6 +2639,10 @@ void QmlMainWindow::presentFrame(ChiakiFfmpegFrame frame, int32_t frames_lost, q
         }
         if (!depth_exceeded && !promote_pending && !pending_exists)
         {
+            // push 之后帧归 placebo_queue 所有，渲染线程的 pl_queue_update / 其它线程的
+            // pl_queue_reset 可能随时经 discard/unmap 释放它；解锁后要用的引用必须在这里先拿
+            if (!synthetic_warmup_frame)
+                queued_frame_ref = av_frame_clone(frame.frame);
             const qint64 push_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
             pl_queue_push(placebo_queue, &src_frame);
             const qint64 push_end_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
@@ -3239,8 +2650,18 @@ void QmlMainWindow::presentFrame(ChiakiFfmpegFrame frame, int32_t frames_lost, q
             CHIAKI_NOISY_DEBUG().nospace()
                 << "[latency] pl_queue_push_us=" << (push_end_us - push_begin_us)
                 << " queue_depth=" << pl_queue_num_frames(placebo_queue);
-            if (!synthetic_warmup_frame)
+            if (!synthetic_warmup_frame) {
                 newest_queued_frame_pts = qMax(newest_queued_frame_pts, frame.pts);
+                // ts_start / playback_started 由 placebo_state_mutex 保护
+                if (!playback_started) {
+                    const uint64_t now_us = chiaki_time_now_monotonic_us();
+                    const uint64_t frame_pts_us = src_frame.pts > 0.0
+                        ? static_cast<uint64_t>(src_frame.pts * 1000000.0)
+                        : 0;
+                    ts_start = frame_pts_us < now_us ? now_us - frame_pts_us : 0;
+                    playback_started = true;
+                }
+            }
             queued = true;
         }
     }
@@ -3411,23 +2832,14 @@ void QmlMainWindow::presentFrame(ChiakiFfmpegFrame frame, int32_t frames_lost, q
     if (dropped_stale_pending)
         refreshPendingFrameAge();
 
-    if (!synthetic_warmup_frame) {
-        {
-            const quint64 reset_seed_generation = reset_seed_capture_generation.loadAcquire();
-            if (reset_seed_capture_active.loadAcquire() != 0 && reset_seed_generation != 0)
-                storeResetSeedFrame(frame.frame, frame.pts, frame.duration, reset_seed_generation);
-        }
+    if (queued_frame_ref) {
+        // frame.frame 已交给 placebo_queue，这里只使用 push 前拿到的引用
+        const quint64 reset_seed_generation = reset_seed_capture_generation.loadAcquire();
+        if (reset_seed_capture_active.loadAcquire() != 0 && reset_seed_generation != 0)
+            storeResetSeedFrame(queued_frame_ref, frame.pts, frame.duration, reset_seed_generation);
 
-        snapshotLastFrame(frame.frame, frame.pts, frame.duration);
-
-        if (!playback_started) {
-            uint64_t now_us = chiaki_time_now_monotonic_us();
-            uint64_t frame_pts_us = src_frame.pts > 0.0
-                ? static_cast<uint64_t>(src_frame.pts * 1000000.0)
-                : 0;
-            ts_start = frame_pts_us < now_us ? now_us - frame_pts_us : 0;
-            playback_started = true;
-        }
+        snapshotLastFrame(queued_frame_ref, frame.pts, frame.duration, true);
+        queued_frame_ref = nullptr;
     }
 
     armStartupVisibility();
@@ -3478,8 +2890,7 @@ void QmlMainWindow::resetPlaceboQueue()
         << "preserve_timeline=" << preserve_timeline
         << "queue_pts_origin=" << queue_pts_origin
         << "playback_started=" << playback_started;
-    pl_queue_reset(placebo_queue);
-    placebo_queue_resets++;
+    resetPlaceboQueueLocked();
     // the next stored frame is compared with the new origin as usual
     queue_rollback_pending = false;
     renderer_cache_flush_pending.storeRelaxed(1);
@@ -3495,8 +2906,6 @@ void QmlMainWindow::resetPlaceboQueue()
         preserve_playback_timeline = false;
     }
     locker.unlock();
-    const quint64 generation = pending_reset_snapshot_generation.loadRelaxed();
-    last_reset_snapshot_generation.storeRelaxed(generation);
     const bool had_pending = hasPendingFrame();
     const quint64 reset_generation = reset_seed_capture_generation.loadAcquire();
     reset_seed_capture_active.storeRelease(0);
@@ -3506,6 +2915,15 @@ void QmlMainWindow::resetPlaceboQueue()
         applyPendingFrame();
     if (!seeded && !had_pending)
         applyKeptFrameSnapshot();
+}
+
+void QmlMainWindow::resetPlaceboQueueLocked()
+{
+    // discard_frame 据此区分主动清队列与真正的丢帧
+    placebo_queue_resetting.storeRelease(1);
+    pl_queue_reset(placebo_queue);
+    placebo_queue_resetting.storeRelease(0);
+    placebo_queue_resets++;
 }
 
 void QmlMainWindow::schedulePlaceboReset()
@@ -3544,7 +2962,24 @@ void QmlMainWindow::resetQueueDepthTracking()
     queue_depth_average.store(0.0, std::memory_order_release);
     queue_depth_cached.storeRelease(0);
     present_backpressure_active.storeRelease(0);
+    queue_depth_emitted.store(0.0, std::memory_order_relaxed);
+    queue_depth_emit_us.store(static_cast<qint64>(chiaki_time_now_monotonic_us()), std::memory_order_relaxed);
     emit queueDepthAverageChanged();
+}
+
+// 逐帧更新的统计属性：数值不变不发；与 0 之间切换立即发；其余最多每 200 ms 发一次
+static bool shouldEmitThrottledStat(std::atomic<qint64> &last_emit_us, std::atomic<double> &last_value, double value)
+{
+    const double previous = last_value.load(std::memory_order_relaxed);
+    if (value == previous)
+        return false;
+    const qint64 now_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+    const bool zero_transition = previous < 0.0 || (value == 0.0) != (previous == 0.0);
+    if (!zero_transition && now_us - last_emit_us.load(std::memory_order_relaxed) < 200000)
+        return false;
+    last_emit_us.store(now_us, std::memory_order_relaxed);
+    last_value.store(value, std::memory_order_relaxed);
+    return true;
 }
 
 double QmlMainWindow::queuePtsOriginCached() const
@@ -3622,7 +3057,8 @@ void QmlMainWindow::updateQueueDepthAverage(int depth)
         next,
         std::memory_order_release,
         std::memory_order_acquire));
-    emit queueDepthAverageChanged();
+    if (shouldEmitThrottledStat(queue_depth_emit_us, queue_depth_emitted, next))
+        emit queueDepthAverageChanged();
 }
 
 void QmlMainWindow::updatePendingFrameAge(double age)
@@ -3632,7 +3068,8 @@ void QmlMainWindow::updatePendingFrameAge(double age)
         QMutexLocker locker(&pending_frame_age_mutex);
         pending_frame_age = clamped;
     }
-    emit pendingFrameAgeChanged();
+    if (shouldEmitThrottledStat(pending_age_emit_us, pending_age_emitted, clamped))
+        emit pendingFrameAgeChanged();
 }
 
 bool QmlMainWindow::storePendingFrame(ChiakiFfmpegFrame &frame, bool take_ownership, bool synthetic_warmup)
@@ -3664,18 +3101,8 @@ bool QmlMainWindow::storePendingFrame(ChiakiFfmpegFrame &frame, bool take_owners
 
         const uint64_t now_us = chiaki_time_now_monotonic_us();
         const bool overflow_enabled = pendingFrameOverflowEnabled();
-        if (!overflow_enabled) {
-            while (!pending_frame_overflow.empty()) {
-                PendingFrameEntry dropped = std::move(pending_frame_overflow.front());
-                pending_frame_overflow.pop_front();
-                if (dropped.frame) {
-                    logDroppedFrameReason("pending_overflow_disabled_drop", static_cast<qint64>(now_us), dropped.pts,
-                                          "overflow disabled");
-                    increaseDroppedFrames();
-                    av_frame_free(&dropped.frame);
-                }
-            }
-        }
+        if (!overflow_enabled)
+            drainPendingOverflowLocked(true);
 
         if (!pending_frame) {
             pending_frame = stored_frame;
@@ -3710,6 +3137,9 @@ bool QmlMainWindow::storePendingFrame(ChiakiFfmpegFrame &frame, bool take_owners
                     av_frame_free(&stored_frame);
                     if (take_ownership)
                         frame.frame = nullptr;
+                    // 提前返回前释放上面 tryLock 拿到的 placebo_state_mutex
+                    if (have_state_lock)
+                        placebo_state_mutex.unlock();
                     return false;
                 }
                 if (overflow_limit == 0) {
@@ -3804,29 +3234,7 @@ bool QmlMainWindow::storeResetSeedFrame(const AVFrame *frame, double pts, float 
     AVFrame *clone = av_frame_clone(frame);
     if (!clone)
         return false;
-
-    {
-        QMutexLocker locker(&reset_seed_mutex);
-        if (reset_seed_frame && reset_seed_generation != generation) {
-            av_frame_free(&reset_seed_frame);
-            reset_seed_frame = nullptr;
-            reset_seed_pts = 0.0;
-            reset_seed_duration = 0.0f;
-            reset_seed_generation = 0;
-        }
-        if (reset_seed_frame && pts <= reset_seed_pts + 1e-6) {
-            av_frame_free(&clone);
-            return false;
-        }
-        if (reset_seed_frame)
-            av_frame_free(&reset_seed_frame);
-        reset_seed_frame = clone;
-        reset_seed_pts = pts;
-        reset_seed_duration = duration;
-        reset_seed_generation = generation;
-    }
-
-    return true;
+    return adoptResetSeedFrame(clone, pts, duration, generation);
 }
 
 bool QmlMainWindow::storeResetSeedFromPendingFrame(quint64 generation)
@@ -3842,29 +3250,34 @@ bool QmlMainWindow::storeResetSeedFromPendingFrame(quint64 generation)
         if (!cloneNewestPendingFrameLocked(clone, pts, duration))
             return false;
     }
+    return adoptResetSeedFrame(clone, pts, duration, generation);
+}
 
-    {
-        QMutexLocker locker(&reset_seed_mutex);
-        if (reset_seed_frame && reset_seed_generation != generation) {
-            av_frame_free(&reset_seed_frame);
-            reset_seed_frame = nullptr;
-            reset_seed_pts = 0.0;
-            reset_seed_duration = 0.0f;
-            reset_seed_generation = 0;
-        }
-        if (reset_seed_frame && pts <= reset_seed_pts + 1e-6) {
-            av_frame_free(&clone);
-            return false;
-        }
-        if (reset_seed_frame)
-            av_frame_free(&reset_seed_frame);
-        reset_seed_frame = clone;
-        reset_seed_pts = pts;
-        reset_seed_duration = duration;
-        reset_seed_generation = generation;
+bool QmlMainWindow::adoptResetSeedFrame(AVFrame *clone, double pts, float duration, quint64 generation)
+{
+    QMutexLocker locker(&reset_seed_mutex);
+    if (reset_seed_frame && reset_seed_generation != generation)
+        clearResetSeedLocked();
+    if (reset_seed_frame && pts <= reset_seed_pts + 1e-6) {
+        av_frame_free(&clone);
+        return false;
     }
-
+    if (reset_seed_frame)
+        av_frame_free(&reset_seed_frame);
+    reset_seed_frame = clone;
+    reset_seed_pts = pts;
+    reset_seed_duration = duration;
+    reset_seed_generation = generation;
     return true;
+}
+
+void QmlMainWindow::clearResetSeedLocked()
+{
+    if (reset_seed_frame)
+        av_frame_free(&reset_seed_frame);
+    reset_seed_pts = 0.0;
+    reset_seed_duration = 0.0f;
+    reset_seed_generation = 0;
 }
 
 void QmlMainWindow::snapshotPendingFrame()
@@ -3911,17 +3324,28 @@ void QmlMainWindow::clearPendingFrameStateLocked()
     pending_frame_queue_origin = 0.0;
     pending_frame_stored_us = 0;
     pending_frame_synthetic_warmup = false;
-    while (!pending_frame_overflow.empty()) {
-        PendingFrameEntry entry = std::move(pending_frame_overflow.front());
-        pending_frame_overflow.pop_front();
-        if (entry.frame)
-            av_frame_free(&entry.frame);
-    }
+    drainPendingOverflowLocked(false);
     pending_frame_present.storeRelease(0);
     queue_stored_frame_pending.storeRelease(0);
     pending_frame_submission_active.storeRelease(0);
     pending_frame_release_queued.storeRelease(0);
     pending_frame_release_queued_us.storeRelease(0);
+}
+
+void QmlMainWindow::drainPendingOverflowLocked(bool count_dropped)
+{
+    while (!pending_frame_overflow.empty()) {
+        PendingFrameEntry entry = std::move(pending_frame_overflow.front());
+        pending_frame_overflow.pop_front();
+        if (!entry.frame)
+            continue;
+        if (count_dropped) {
+            logDroppedFrameReason("pending_overflow_disabled_drop", static_cast<qint64>(chiaki_time_now_monotonic_us()), entry.pts,
+                                  "overflow disabled");
+            increaseDroppedFrames();
+        }
+        av_frame_free(&entry.frame);
+    }
 }
 
 void QmlMainWindow::prunePendingFramesBeforeLocked(double cutoff_pts)
@@ -4096,41 +3520,26 @@ bool QmlMainWindow::dropPendingFrameLocked()
 
 void QmlMainWindow::snapshotLastFrame(AVFrame *frame, double pts, float duration, bool take_ownership)
 {
-    // qCInfo(chiakiGui) << "snapshotLastFrame invoked pts=" << pts << " duration=" << duration;
-    bool stored = false;
-    const char *reason = "unknown";
-    auto log_result = [&]() {
-        // qCInfo(chiakiGui) << "snapshotLastFrame result stored=" << stored << " reason=" << reason;
-    };
     auto release_owned_frame = [&]() {
         if (take_ownership && frame)
             av_frame_free(&frame);
     };
 
-    if (!frame) {
-        reason = "null frame";
-        log_result();
+    if (!frame)
         return;
-    }
     const bool is_hw = frame->hw_frames_ctx != nullptr;
     if (!is_hw && !frame->data[0]) {
-        reason = "missing data";
         release_owned_frame();
-        log_result();
         return;
     }
     if (!is_hw && av_pix_fmt_count_planes(static_cast<AVPixelFormat>(frame->format)) <= 0) {
-        reason = "no planes";
         release_owned_frame();
-        log_result();
         return;
     }
 
     AVFrame *clone = take_ownership ? frame : av_frame_clone(frame);
     if (!clone) {
-        reason = "clone failure";
         release_owned_frame();
-        log_result();
         return;
     }
 
@@ -4150,25 +3559,30 @@ void QmlMainWindow::snapshotLastFrame(AVFrame *frame, double pts, float duration
         }
     }
     clone->opaque = this;
-    AVFrame *fallback_clone = make_fallback_snapshot_frame(frame);
-    {
-        QMutexLocker locker(&kept_frame_mutex);
-        if (kept_frame)
-            av_frame_free(&kept_frame);
-        if (fallback_frame)
-            av_frame_free(&fallback_frame);
-        kept_frame = clone;
-        kept_frame_pts = pts;
-        kept_frame_duration = duration;
-        stored = true;
-        reason = "stored";
-        fallback_frame = fallback_clone;
-        if (!fallback_clone && frame->hw_frames_ctx && frame->format != AV_PIX_FMT_VULKAN)
+    // 硬件帧的 CPU 回退副本（GPU→CPU 回读）不在这里逐帧生成，
+    // 改由 keptFrameReplaySourceLocked() 在真正回放时按需生成一次
+    QMutexLocker locker(&kept_frame_mutex);
+    if (kept_frame)
+        av_frame_free(&kept_frame);
+    if (fallback_frame)
+        av_frame_free(&fallback_frame);
+    kept_frame = clone;
+    kept_frame_pts = pts;
+    kept_frame_duration = duration;
+    fallback_frame_attempted = false;
+}
+
+AVFrame *QmlMainWindow::keptFrameReplaySourceLocked()
+{
+    if (!kept_frame)
+        return nullptr;
+    if (!fallback_frame && !fallback_frame_attempted) {
+        fallback_frame_attempted = true;
+        fallback_frame = make_fallback_snapshot_frame(kept_frame);
+        if (!fallback_frame && kept_frame->hw_frames_ctx && kept_frame->format != AV_PIX_FMT_VULKAN)
             qCWarning(chiakiGui) << "snapshotLastFrame: failed to create fallback frame";
     }
-    snapshot_generation.fetchAndAddRelaxed(1);
-    // qCInfo(chiakiGui) << "snapshotLastFrame: stored kept_frame pts=" << pts << " duration=" << duration;
-    log_result();
+    return fallback_frame ? fallback_frame : kept_frame;
 }
 
 void QmlMainWindow::clearSnapshotFrame()
@@ -4180,6 +3594,7 @@ void QmlMainWindow::clearSnapshotFrame()
         av_frame_free(&fallback_frame);
     kept_frame = nullptr;
     fallback_frame = nullptr;
+    fallback_frame_attempted = false;
 }
 
 bool QmlMainWindow::enqueueKeptFrame(double queue_pts_origin_hint, bool deinterlace_enabled, double &used_origin)
@@ -4189,7 +3604,7 @@ bool QmlMainWindow::enqueueKeptFrame(double queue_pts_origin_hint, bool deinterl
     float duration = 0.0f;
     {
         QMutexLocker locker(&kept_frame_mutex);
-        AVFrame *source = fallback_frame ? fallback_frame : kept_frame;
+        AVFrame *source = keptFrameReplaySourceLocked();
         if (!source)
             return false;
         clone = clone_frame_for_replay(source);
@@ -4272,8 +3687,7 @@ bool QmlMainWindow::queueStoredFrame(AVFrame *frame, double pts, float duration,
         double queue_origin = synthetic_warmup ? pts : queue_pts_origin;
         if (!synthetic_warmup && (rollback_pending || queue_pts_origin < 0.0 || pts + 1e-6 < queue_pts_origin)) {
             logPtsRollback("applyPendingFrame/rollback", pts, queue_pts_origin, preserve_timeline, duration * 1000.0);
-            pl_queue_reset(placebo_queue);
-            placebo_queue_resets++;
+            resetPlaceboQueueLocked();
             queue_rollback_pending = false;
             resetQueueDepthTracking();
             const double old_origin = queue_pts_origin;
@@ -4320,8 +3734,23 @@ bool QmlMainWindow::queueStoredFrame(AVFrame *frame, double pts, float duration,
             CHIAKI_NOISY_DEBUG().nospace()
                 << "[latency] pl_queue_push_stored_us=" << (push_end_us - push_begin_us)
                 << " queue_depth=" << pl_queue_num_frames(placebo_queue);
-            if (!synthetic_warmup)
+            if (!synthetic_warmup) {
                 newest_queued_frame_pts = qMax(newest_queued_frame_pts, pts);
+                // ts_start / playback_started 由 placebo_state_mutex 保护
+                const uint64_t now_us = chiaki_time_now_monotonic_us();
+                const uint64_t frame_pts_us = src_frame.pts > 0.0
+                    ? static_cast<uint64_t>(src_frame.pts * 1000000.0)
+                    : 0;
+                if (!playback_started) {
+                    ts_start = frame_pts_us < now_us ? now_us - frame_pts_us : 0;
+                    playback_started = true;
+                } else if (ts_start) {
+                    const double current_pts = static_cast<double>(now_us - ts_start) / 1000000.0;
+                    const double catch_up_threshold = qMax(static_cast<double>(duration) * 2.0, 0.05);
+                    if (src_frame.pts > current_pts + catch_up_threshold)
+                        ts_start = frame_pts_us < now_us ? now_us - frame_pts_us : 0;
+                }
+            }
         }
     }
 
@@ -4334,7 +3763,10 @@ bool QmlMainWindow::queueStoredFrame(AVFrame *frame, double pts, float duration,
         };
         const bool stored = storePendingFrame(deferred_frame, true, synthetic_warmup);
         if (!stored) {
-            av_frame_free(&frame);
+            // storePendingFrame 失败时可能已释放该帧并把 deferred_frame.frame 置空；
+            // 只释放仍归我们所有的指针，避免对 frame 二次释放
+            if (deferred_frame.frame)
+                av_frame_free(&deferred_frame.frame);
             return false;
         }
         if (!synthetic_warmup && !has_video && startup_video_visible_pending.loadAcquire() == 0)
@@ -4358,7 +3790,8 @@ bool QmlMainWindow::queueStoredFrame(AVFrame *frame, double pts, float duration,
                 .recovered = false,
             };
             if (!storePendingFrame(deferred_warmup_frame, true, true)) {
-                av_frame_free(&frame);
+                if (deferred_warmup_frame.frame)
+                    av_frame_free(&deferred_warmup_frame.frame);
                 return false;
             }
             scheduleUpdate(false, UpdateRequestReason::PendingFrame);
@@ -4371,22 +3804,6 @@ bool QmlMainWindow::queueStoredFrame(AVFrame *frame, double pts, float duration,
                 scheduleUpdate(false, UpdateRequestReason::QueueStoredFrame);
         }
         return true;
-    }
-
-    {
-        uint64_t now_us = chiaki_time_now_monotonic_us();
-        uint64_t frame_pts_us = src_frame.pts > 0.0
-            ? static_cast<uint64_t>(src_frame.pts * 1000000.0)
-            : 0;
-        if (!playback_started) {
-            ts_start = frame_pts_us < now_us ? now_us - frame_pts_us : 0;
-            playback_started = true;
-        } else if (ts_start) {
-            const double current_pts = static_cast<double>(now_us - ts_start) / 1000000.0;
-            const double catch_up_threshold = qMax(static_cast<double>(duration) * 2.0, 0.05);
-            if (src_frame.pts > current_pts + catch_up_threshold)
-                ts_start = frame_pts_us < now_us ? now_us - frame_pts_us : 0;
-        }
     }
 
     if (!has_video && startup_first_real_frame_queued_pending_visibility.loadAcquire() == 0)
@@ -4410,10 +3827,7 @@ bool QmlMainWindow::applyResetSeedFrame(quint64 generation)
         if (!reset_seed_frame)
             return false;
         if (reset_seed_generation != generation) {
-            av_frame_free(&reset_seed_frame);
-            reset_seed_pts = 0.0;
-            reset_seed_duration = 0.0f;
-            reset_seed_generation = 0;
+            clearResetSeedLocked();
             return false;
         }
         frame = reset_seed_frame;
@@ -4440,7 +3854,7 @@ bool QmlMainWindow::applyKeptFrameSnapshot()
     float duration = 0.0f;
     {
         QMutexLocker locker(&kept_frame_mutex);
-        AVFrame *source = fallback_frame ? fallback_frame : kept_frame;
+        AVFrame *source = keptFrameReplaySourceLocked();
         if (!source)
             return false;
         clone = clone_frame_for_replay(source);
@@ -4669,19 +4083,21 @@ bool QmlMainWindow::hasBufferedWork()
 
 int QmlMainWindow::effectiveQueueDepthLimit() const
 {
-    int depth_limit = kDefaultQueueDepthLimit;
-
     // Test hook: allow forcing queue depth via env var for quick A/B experiments.
-    const QByteArray force_depth = qgetenv("CHIAKI_TEST_QUEUE_DEPTH");
-    if (!force_depth.isEmpty()) {
-        bool ok = false;
-        const int v = force_depth.toInt(&ok);
-        if (ok && v > 0)
-            depth_limit = v;
-    }
-
-    // Always use low-latency queue depth regardless of frame mixer mode.
-    return qMax(depth_limit, 2);
+    // 逐帧调用，环境变量只在首次调用时读取
+    static const int depth_limit = []() {
+        int limit = kDefaultQueueDepthLimit;
+        const QByteArray force_depth = qgetenv("CHIAKI_TEST_QUEUE_DEPTH");
+        if (!force_depth.isEmpty()) {
+            bool ok = false;
+            const int v = force_depth.toInt(&ok);
+            if (ok && v > 0)
+                limit = v;
+        }
+        // Always use low-latency queue depth regardless of frame mixer mode.
+        return qMax(limit, 2);
+    }();
+    return depth_limit;
 }
 
 int QmlMainWindow::pendingFrameOverflowLimit(int submission_depth_limit) const
@@ -4718,6 +4134,10 @@ AVBufferRef *QmlMainWindow::vulkanHwDeviceCtx()
     }
 
     vulkan_hw_dev_ctx = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VULKAN);
+    if (!vulkan_hw_dev_ctx) {
+        qCWarning(chiakiGui) << "Failed to allocate Vulkan decode context";
+        return nullptr;
+    }
     AVHWDeviceContext *hwctx = reinterpret_cast<AVHWDeviceContext*>(vulkan_hw_dev_ctx->data);
     hwctx->user_opaque = const_cast<void*>(reinterpret_cast<const void*>(placebo_vulkan));
     AVVulkanDeviceContext *vkctx = reinterpret_cast<AVVulkanDeviceContext*>(hwctx->hwctx);
@@ -4835,6 +4255,7 @@ void QmlMainWindow::doneOpenGLContextCurrent()
 
 void QmlMainWindow::init(Settings *settings, bool exit_app_on_stream_exit)
 {
+    refreshRenderSettingsCache();
     bypass_frame_queue = settings->GetDirectFrameMapping();
     render_backend = settings->GetRenderBackend();
     setSurfaceType(render_backend == RenderBackend::Vulkan ? QWindow::VulkanSurface : QWindow::OpenGLSurface);
@@ -5144,9 +4565,6 @@ renderer_backend_ready:
     buffered_pace_thread = new BufferedPlaybackPacerThread(this);
     buffered_pace_thread->start();
 
-    present_pace_thread = new DeferredPresentPacerThread(this);
-    present_pace_thread->start();
-
     vulkan_deferred_swap_enabled = settings->GetVulkanDeferredSwap();
     deferred_swap_thread = new DeferredSwapThread(this);
     deferred_swap_thread->start(QThread::HighPriority);
@@ -5159,6 +4577,13 @@ renderer_backend_ready:
     ChiakiTranslation::SetQmlEngine(qml_engine);
 
     backend = new QmlBackend(settings, this);
+    // 显示目标设置没有并入 placeboChanged，单独监听以刷新渲染线程用的设置缓存
+    if (QmlSettings *qml_settings = backend->qmlSettings()) {
+        connect(qml_settings, &QmlSettings::displayTargetTrcChanged, this, &QmlMainWindow::refreshRenderSettingsCache);
+        connect(qml_settings, &QmlSettings::displayTargetPrimChanged, this, &QmlMainWindow::refreshRenderSettingsCache);
+        connect(qml_settings, &QmlSettings::displayTargetPeakChanged, this, &QmlMainWindow::refreshRenderSettingsCache);
+        connect(qml_settings, &QmlSettings::displayTargetContrastChanged, this, &QmlMainWindow::refreshRenderSettingsCache);
+    }
     stats_overlay_widget = new StatsOverlayWidget(this, backend);
     connect(backend, &QmlBackend::sessionChanged, this, [this, exit_app_on_stream_exit](StreamSession *s) {
         const bool preserve_startup_warmup = s && startup_warmup_preserve_next_session_change;
@@ -5183,44 +4608,35 @@ renderer_backend_ready:
             {
                 QMutexLocker locker(&placebo_state_mutex);
                 // pl_queue_reset frees the frames a render may still be drawing, so let that render
-                // finish with them first; that's far shorter than draining the render thread
-                QElapsedTimer frame_mix_wait;
-                frame_mix_wait.start();
-                while (frame_mix_in_use && frame_mix_wait.elapsed() < 1000) {
-                    locker.unlock();
-                    QThread::usleep(500);
-                    locker.relock();
+                // finish with them first; that's far shorter than draining the render thread.
+                // render() 释放 frame_mix 时会唤醒 frame_mix_released，不再轮询忙等
+                QDeadlineTimer frame_mix_deadline(1000);
+                while (frame_mix_in_use) {
+                    if (!frame_mix_released.wait(&placebo_state_mutex, frame_mix_deadline))
+                        break;
                 }
                 if (frame_mix_in_use)
                     qCWarning(chiakiGui) << "Resetting the frame queue while a render still uses it after waiting 1 s";
-                pl_queue_reset(placebo_queue);
-                placebo_queue_resets++;
+                resetPlaceboQueueLocked();
                 queue_rollback_pending = false;
                 newest_queued_frame_pts = -1.0;
+                // 时间线状态由 placebo_state_mutex 保护
+                queue_pts_origin = -1.0;
+                setQueuePtsOriginCached(queue_pts_origin);
+                playback_started = false;
+                ts_start = 0;
             }
             resetQueueDepthTracking();
             {
                 QMutexLocker locker(&reset_seed_mutex);
-                if (reset_seed_frame)
-                    av_frame_free(&reset_seed_frame);
-                reset_seed_pts = 0.0;
-                reset_seed_duration = 0.0f;
-                reset_seed_generation = 0;
+                clearResetSeedLocked();
             }
             clearSnapshotFrame();
-            snapshot_generation.storeRelaxed(0);
-            pending_reset_snapshot_generation.storeRelaxed(0);
-            last_reset_snapshot_generation.storeRelaxed(0);
             next_buffered_update_us = 0;
             last_buffered_interval_us = 0;
             buffered_timer_fired.storeRelease(0);
-            queue_pts_origin = -1.0;
-            setQueuePtsOriginCached(queue_pts_origin);
-            newest_queued_frame_pts = -1.0;
             reset_seed_capture_active.storeRelease(0);
             reset_seed_capture_generation.storeRelease(0);
-            playback_started = false;
-            ts_start = 0;
             quick_begin_wait_last_us = 0;
             quick_render_skip_next = 0;
             queue_stored_frame_pending.storeRelease(0);
@@ -5236,9 +4652,6 @@ renderer_backend_ready:
             updatePendingFrameAge(0.0);
             if (buffered_pace_thread)
                 buffered_pace_thread->disarm();
-            present_pace_timer_rearm.storeRelease(0);
-            if (present_pace_thread)
-                present_pace_thread->disarm();
             last_swap_return_us.storeRelease(0);
             deferred_present_in_flight.storeRelease(0);
             schedule_frame_mixer_active.storeRelaxed(configuredFrameMixerEnabledForScheduling() ? 1 : 0);
@@ -5426,10 +4839,7 @@ void QmlMainWindow::update()
         quick_render->polishItems();
         // QQuickRenderControl::sync() reads the QML items, so the GUI thread has to wait
         // for it; otherwise it can change or free them while the scene graph is synced
-        if (quick_render->thread() == QThread::currentThread())
-            sync();
-        else
-            QMetaObject::invokeMethod(quick_render, std::bind(&QmlMainWindow::sync, this), Qt::BlockingQueuedConnection);
+        runOnObjectThreadBlocking(quick_render, [this]() { sync(); });
     }
 
     last_render_dispatch_us.storeRelease(static_cast<qint64>(chiaki_time_now_monotonic_us()));
@@ -5458,7 +4868,6 @@ void QmlMainWindow::scheduleUpdate(bool force, UpdateRequestReason reason)
     }
 
     if (force && reason == UpdateRequestReason::PendingFrame) {
-        last_update_request_reason.storeRelaxed(static_cast<int>(reason));
         const qint64 schedule_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
         last_schedule_update_us.storeRelease(schedule_us);
         last_update_us = schedule_us;
@@ -5472,7 +4881,6 @@ void QmlMainWindow::scheduleUpdate(bool force, UpdateRequestReason reason)
     } else {
         update_pending.storeRelaxed(1);
     }
-    last_update_request_reason.storeRelaxed(static_cast<int>(reason));
     last_schedule_update_us.storeRelease(static_cast<qint64>(chiaki_time_now_monotonic_us()));
     QMetaObject::invokeMethod(this, [this]() {
         update_pending.storeRelaxed(0);
@@ -5591,14 +4999,8 @@ bool QmlMainWindow::throttleFramePresentation(double interval_s)
         last_throttle_interval_s = 0.0;
     };
 
-    if (present_pacing_reset_pending.fetchAndStoreRelaxed(0) != 0)
-        reset_present_pacing();
-
     if (interval_s <= 0.0) {
         reset_present_pacing();
-        present_pace_timer_rearm.storeRelease(0);
-        if (present_pace_thread)
-            present_pace_thread->disarm();
         return true;
     }
     const uint64_t interval_us = static_cast<uint64_t>(interval_s * 1000000.0 + 0.5);
@@ -5643,54 +5045,12 @@ bool QmlMainWindow::throttleFramePresentation(double interval_s)
         const uint64_t after_sleep_us = chiaki_time_now_monotonic_us();
         wait_us = target_wakeup_us > after_sleep_us ? (target_wakeup_us - after_sleep_us) : 0;
     }
-    if (ui_priority_update_pending.fetchAndStoreRelaxed(0) != 0 ||
-        present_pacing_reset_pending.fetchAndStoreRelaxed(0) != 0) {
+    if (ui_priority_update_pending.fetchAndStoreRelaxed(0) != 0) {
         reset_present_pacing();
     } else {
         next_frame_target_us += interval_us;
     }
-    present_pace_timer_rearm.storeRelease(0);
-    last_present_target_us.storeRelease(0);
-    last_present_wakeup_target_us.storeRelease(0);
-    if (present_pace_thread)
-        present_pace_thread->disarm();
     return true;
-}
-
-void QmlMainWindow::handleDeferredPresentWake(qint64 timer_fire_us)
-{
-    logTimerFireInterval(timer_fire_us);
-    if (present_pace_timer_rearm.fetchAndStoreRelaxed(0) == 0)
-        return;
-
-    const qint64 target_wakeup_us = last_present_wakeup_target_us.loadAcquire();
-    const qint64 target_us = last_present_target_us.loadAcquire();
-    bool render_scheduled_now = false;
-    {
-        QMutexLocker locker(&render_schedule_mutex);
-        render_scheduled_now = render_scheduled;
-    }
-    const bool render_active_now = render_active.loadAcquire() != 0;
-    logDeferredTimerWakeup(timer_fire_us,
-                           target_wakeup_us,
-                           target_us,
-                           0,
-                           render_active_now,
-                           render_scheduled_now);
-    // Keep pacing event-driven: retry until the render thread is idle again.
-    if (render_active_now || render_scheduled_now) {
-        bool retry_armed = false;
-        present_pace_timer_rearm.storeRelease(1);
-        if (present_pace_thread) {
-            const qint64 retry_wakeup_us = timer_fire_us + 1000;
-            last_present_wakeup_target_us.storeRelease(retry_wakeup_us);
-            present_pace_thread->arm(retry_wakeup_us);
-            retry_armed = true;
-        }
-        logDeferredPresentRetry(timer_fire_us, render_active_now, render_scheduled_now, retry_armed);
-        return;
-    }
-    scheduleUpdate(false, UpdateRequestReason::VSync);
 }
 
 bool QmlMainWindow::enqueueDeferredSwap(qint64 submit_begin_us,
@@ -5726,7 +5086,11 @@ void QmlMainWindow::processDeferredSwapTask(qint64 submit_begin_us,
                                             qint64 present_interval_us,
                                             qint64 present_submit_interval_us)
 {
-    auto snapshot_render_schedule_state = [this]() {
+    // 只用于日志参数；日志函数在 debug 关闭时直接返回，此时不必加锁取快照
+    const bool stats_debug = chiakiGui().isDebugEnabled();
+    auto snapshot_render_schedule_state = [this, stats_debug]() {
+        if (!stats_debug)
+            return qMakePair(false, false);
         QMutexLocker locker(&render_schedule_mutex);
         return qMakePair(render_scheduled, render_pending);
     };
@@ -5818,12 +5182,7 @@ void QmlMainWindow::processDeferredSwapTask(qint64 submit_begin_us,
                                       true);
             if (swap_us >= present_swap_begin_us)
                 logLatencyStats("swap_call", swap_us - present_swap_begin_us);
-            const qint64 observed = swap_us - submit_begin_local_us;
-            if (observed > 0) {
-                const long long prev = g_submit_swap_est_us.load(std::memory_order_acquire);
-                const long long next = static_cast<long long>(((prev * 7ll) + observed) / 8ll);
-                g_submit_swap_est_us.store(next, std::memory_order_release);
-            }
+            updateSubmitSwapEstimate(swap_us - submit_begin_local_us);
         }
     }
 }
@@ -5871,6 +5230,8 @@ void QmlMainWindow::drainDeferredSwaps()
 
 void QmlMainWindow::updatePlacebo()
 {
+    // 先刷新缓存，渲染线程看到 renderparams_changed 时读到的就是新值
+    refreshRenderSettingsCache();
     renderparams_changed = true;
     schedule_frame_mixer_active.storeRelaxed(configuredFrameMixerEnabledForScheduling() ? 1 : 0);
 }
@@ -5879,12 +5240,7 @@ void QmlMainWindow::updateVSync()
 {
     if (!pendingFrameOverflowEnabled()) {
         QMutexLocker locker(&pending_frame_mutex);
-        while (!pending_frame_overflow.empty()) {
-            PendingFrameEntry entry = std::move(pending_frame_overflow.front());
-            pending_frame_overflow.pop_front();
-            if (entry.frame)
-                av_frame_free(&entry.frame);
-        }
+        drainPendingOverflowLocked(false);
         if (!pending_frame) {
             pending_frame_present.storeRelease(0);
             queue_stored_frame_pending.storeRelease(0);
@@ -6071,14 +5427,21 @@ void QmlMainWindow::destroySwapchain()
         QMutexLocker locker(&placebo_swapchain_mutex);
         pl_swapchain_destroy(&placebo_swapchain);
     }
-    if (render_backend == RenderBackend::Vulkan)
+    if (render_backend == RenderBackend::Vulkan && surface != VK_NULL_HANDLE) {
         vk_funcs.vkDestroySurfaceKHR(placebo_vk_inst->instance, surface, nullptr);
+        surface = VK_NULL_HANDLE;
+    }
     if (render_backend == RenderBackend::OpenGL && quick_fbo) {
         if (!makeOpenGLContextCurrent()) {
             qCWarning(chiakiGui) << "Failed to make OpenGL context current while destroying swapchain";
             swapchain_size = QSize();
             return;
         }
+        // quick_tex 与 Qt Quick 的渲染目标都指向这个 FBO，删除前先解除，避免悬垂
+        if (quick_window)
+            quick_window->setRenderTarget(QQuickRenderTarget());
+        if (quick_tex)
+            pl_tex_destroy(placeboGpu(), &quick_tex);
         delete quick_fbo;
         quick_fbo = nullptr;
         doneOpenGLContextCurrent();
@@ -6215,10 +5578,7 @@ void QmlMainWindow::updateSwapchain()
         QMetaObject::invokeMethod(quick_render, std::bind(&QmlMainWindow::resizeSwapchain, this), Qt::QueuedConnection);
     quick_render->polishItems();
     // the GUI thread has to wait for sync(), as in update()
-    if (quick_render->thread() == QThread::currentThread())
-        sync();
-    else
-        QMetaObject::invokeMethod(quick_render, std::bind(&QmlMainWindow::sync, this), Qt::BlockingQueuedConnection);
+    runOnObjectThreadBlocking(quick_render, [this]() { sync(); });
     QMetaObject::invokeMethod(quick_render, std::bind(&QmlMainWindow::render, this), Qt::QueuedConnection);
     const qint64 update_swapchain_end_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
     if (update_swapchain_end_us >= update_swapchain_begin_us && update_swapchain_end_us - update_swapchain_begin_us >= 12000) {
@@ -6423,8 +5783,6 @@ void QmlMainWindow::handleVulkanRendererFallback(const QString &title, const QSt
     deferred_present_in_flight.storeRelease(0);
     quick_need_sync.storeRelease(0);
     quick_need_render.storeRelease(0);
-    if (present_pace_thread)
-        present_pace_thread->disarm();
     if (buffered_pace_thread)
         buffered_pace_thread->disarm();
 
@@ -6468,7 +5826,11 @@ void QmlMainWindow::render()
     const qint64 schedule_us = last_schedule_update_us.loadAcquire();
     if (schedule_us > 0 && render_entry_us >= schedule_us)
         logLatencyStats("schedule_to_render", render_entry_us - schedule_us);
-    auto snapshotRenderScheduleState = [this]() {
+    // 只用于日志参数；日志函数在 debug 关闭时直接返回，此时不必加锁取快照
+    const bool stats_debug = chiakiGui().isDebugEnabled();
+    auto snapshotRenderScheduleState = [this, stats_debug]() {
+        if (!stats_debug)
+            return qMakePair(false, false);
         QMutexLocker locker(&render_schedule_mutex);
         return qMakePair(render_scheduled, render_pending);
     };
@@ -6540,26 +5902,6 @@ void QmlMainWindow::render()
                 self->queuePendingFrameRelease();
             else
                 self->scheduleRenderIfBacklog(QmlMainWindow::UpdateRequestReason::PendingFrame);
-            if (self->present_pace_timer_rearm.fetchAndStoreRelaxed(0) != 0) {
-                bool render_scheduled_now = false;
-                {
-                    QMutexLocker locker(&self->render_schedule_mutex);
-                    render_scheduled_now = self->render_scheduled || self->render_pending;
-                }
-                if (render_scheduled_now) {
-                    // A new render is already queued; keep the rearm flag so the
-                    // pacer retries after that render finishes too.
-                    self->present_pace_timer_rearm.storeRelease(1);
-                } else {
-                    // Render is now idle and the deferred present pacer was
-                    // blocked waiting for us.  Stop the 1ms polling retry and
-                    // directly schedule the VSync update — event-driven rather
-                    // than busy-polling at ~200 Hz.
-                    if (self->present_pace_thread)
-                        self->present_pace_thread->disarm();
-                    self->scheduleUpdate(false, QmlMainWindow::UpdateRequestReason::VSync);
-                }
-            }
         }
     } render_guard(this, render_active, render_entry_us);
 
@@ -6572,34 +5914,8 @@ void QmlMainWindow::render()
             pending_frame_release_queued.storeRelease(0);
     }
 
-    auto queueHasWork = [this]() {
-        const int cached_depth = queue_depth_cached.loadAcquire();
-        if (cached_depth > 0)
-            return true;
-        if (!placebo_state_mutex.tryLock())
-            return false;
-        const int depth = pl_queue_num_frames(placebo_queue);
-        placebo_state_mutex.unlock();
-        queue_depth_cached.storeRelease(depth);
-        return depth > 0;
-    };
-
-    auto hasBufferedWork = [this]() {
-        const int cached_depth = queue_depth_cached.loadAcquire();
-        if (cached_depth > 0)
-            return true;
-        if (placebo_state_mutex.tryLock()) {
-            const int depth = pl_queue_num_frames(placebo_queue);
-            placebo_state_mutex.unlock();
-            queue_depth_cached.storeRelease(depth);
-            if (depth > 0)
-                return true;
-        }
-        if (hasPendingFrame())
-            return true;
-        if (placebo_reset_pending.loadAcquire() != 0)
-            return true;
-        return false;
+    auto queueHasWork = [&snapshotQueueDepth]() {
+        return snapshotQueueDepth() > 0;
     };
 
     auto finalize_render = [this]() {
@@ -6676,35 +5992,25 @@ void QmlMainWindow::render()
         pl_renderer_flush_cache(placebo_renderer);
 
     const struct pl_render_params *render_params = &pl_render_default_params;
-    const PlaceboUpscaler configured_upscaler = settings->GetPlaceboUpscaler();
+    // 渲染线程不直接读 QSettings，使用 GUI 线程维护的缓存
+    const RenderSettingsCache render_settings = renderSettingsSnapshot();
+    const PlaceboUpscaler configured_upscaler = render_settings.upscaler;
     switch (video_preset) {
     case VideoPreset::Fast:
         render_params = &pl_render_fast_params;
         break;
     case VideoPreset::Default:
         render_params = &pl_render_default_params;
-        if (render_params->deinterlace_params)
-            this->renderparams_opts->params.deinterlace_params = render_params->deinterlace_params;
         break;
     case VideoPreset::HighQuality:
-        render_params = &pl_render_high_quality_params;
-        if (render_params->deinterlace_params)
-            this->renderparams_opts->params.deinterlace_params = render_params->deinterlace_params;
-        break;
     case VideoPreset::HighQualitySpatial:
-        render_params = &pl_render_high_quality_params;
-        if (render_params->deinterlace_params)
-            this->renderparams_opts->params.deinterlace_params = render_params->deinterlace_params;
-        break;
     case VideoPreset::HighQualityAdvancedSpatial:
         render_params = &pl_render_high_quality_params;
-        if (render_params->deinterlace_params)
-            this->renderparams_opts->params.deinterlace_params = render_params->deinterlace_params;
         break;
     case VideoPreset::Custom:
         if (renderparams_changed) {
             renderparams_changed = false;
-            QMap<QString, QString> paramsData = settings->GetPlaceboValues();
+            QMap<QString, QString> paramsData = renderPlaceboValuesSnapshot();
             QMapIterator<QString, QString> i(paramsData);
             bool invalid_render_params = false;
             {
@@ -6733,17 +6039,19 @@ void QmlMainWindow::render()
         render_params = &(this->renderparams_opts->params);
         break;
     }
+    // 非 Fast/Custom 预设：把预设的 deinterlace 参数同步到 renderparams_opts（presentFrame 据此决定 first_field）
+    if (video_preset != VideoPreset::Fast && video_preset != VideoPreset::Custom && render_params->deinterlace_params)
+        this->renderparams_opts->params.deinterlace_params = render_params->deinterlace_params;
 
     struct pl_render_params params = *render_params;
-    params.frame_mixer = effectiveFrameMixerConfig(&params);
+    params.frame_mixer = effectiveFrameMixerConfig();
     const bool content_timed = params.frame_mixer == nullptr;
     const bool mixer_active = params.frame_mixer != nullptr;
-    const bool has_settings = settings != nullptr;
-    const bool apply_display_target = has_settings && stream_session_active.loadAcquire() != 0;
-    const int target_trc = apply_display_target ? settings->GetDisplayTargetTrc() : 0;
-    const int target_prim = apply_display_target ? settings->GetDisplayTargetPrim() : 0;
-    const int target_peak = apply_display_target ? settings->GetDisplayTargetPeak() : 0;
-    const int target_contrast = apply_display_target ? settings->GetDisplayTargetContrast() : 0;
+    const bool apply_display_target = render_settings.has_settings && stream_session_active.loadAcquire() != 0;
+    const int target_trc = apply_display_target ? render_settings.target_trc : 0;
+    const int target_prim = apply_display_target ? render_settings.target_prim : 0;
+    const int target_peak = apply_display_target ? render_settings.target_peak : 0;
+    const int target_contrast = apply_display_target ? render_settings.target_contrast : 0;
 
     uint64_t ts_pre_update = chiaki_time_now_monotonic_us();
     double refresh_rate = screen() ? screen()->refreshRate() : 60.0;
@@ -6771,9 +6079,7 @@ void QmlMainWindow::render()
     qparams.interpolation_threshold = mixer_active ? 0.01 : 0.0;
     qparams.radius = pl_frame_mix_radius(&params);
     qparams.vsync_duration = vsync_duration;
-    qparams.pts = playback_started
-        ? (double)(ts_pre_update - ts_start) / 1000000.0 + vsync_duration - kPtsStaleMarginS
-        : 0.0;
+    // qparams.pts 依赖 ts_start / playback_started，放到 placebo_state_mutex 内计算（见下方队列分支）
     const int depth_limit = effectiveQueueDepthLimit();
     enum pl_queue_status queue_status;
     bool kept_frame_enqueued = false;
@@ -6820,6 +6126,9 @@ void QmlMainWindow::render()
         queue_depth_before_update = 0;
     } else {
         TimedMutexLocker locker(placebo_state_mutex, "render_queue_update");
+        qparams.pts = playback_started
+            ? (double)(ts_pre_update - ts_start) / 1000000.0 + vsync_duration - kPtsStaleMarginS
+            : 0.0;
         queue_depth_before_update = pl_queue_num_frames(placebo_queue);
         const qint64 queue_update_work_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
         queue_status = pl_queue_update(placebo_queue, &frame_mix, &qparams);
@@ -6873,6 +6182,7 @@ void QmlMainWindow::render()
                 return;
             QMutexLocker locker(&window->placebo_state_mutex);
             window->frame_mix_in_use = false;
+            window->frame_mix_released.wakeAll();
         }
     } frame_mix_release{bypass_frame_queue ? nullptr : this};
     switch (queue_status) {
@@ -6927,37 +6237,45 @@ void QmlMainWindow::render()
     updateQueueDepthAverage(snapshotQueueDepth());
     refreshPendingFrameAge();
 
-    if (render_backend == RenderBackend::OpenGL && quick_need_render.loadRelaxed()) {
+    // Qt Quick 场景渲染（B8/R6）：每次 render() 只执行一次。OpenGL 必须在
+    // pl_swapchain_start_frame 之前完成（会切换默认帧缓冲），其余后端在目标帧准备好之后执行
+    auto render_quick_scene = [this]() {
+        if (!quick_need_render.loadRelaxed())
+            return;
         const bool quick_skip_next = stream_session_active.loadAcquire() != 0 && quick_render_skip_next != 0;
         if (quick_skip_next && !quick_frame) {
+            // 跳过本次，保留 quick_need_render 让下一次 render() 处理
             quick_render_skip_next = 0;
             quick_need_render.storeRelaxed(1);
-        } else {
-            quick_need_render.storeRelaxed(0);
-            const qint64 quick_begin_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
-            if (!quick_frame)
-                beginFrame();
-            const qint64 quick_begin_after_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
-            if (quick_begin_after_us >= quick_begin_begin_us)
-                logQuickBeginFrameStats(quick_begin_after_us, quick_begin_after_us - quick_begin_begin_us);
-            if (quick_frame) {
-                const qint64 quick_render_call_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
-                clearQuickOpenGLTarget(quick_fbo);
-                quick_render->render();
-                const qint64 quick_render_call_after_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
-                if (quick_render_call_after_us >= quick_render_call_begin_us)
-                    logQuickRenderStats(quick_render_call_after_us, quick_render_call_after_us - quick_render_call_begin_us);
-            }
-            const qint64 quick_end_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
-            endFrame();
-            const qint64 quick_end_after_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
-            if (quick_end_after_us >= quick_end_begin_us)
-                logQuickEndFrameStats(quick_end_after_us, quick_end_after_us - quick_end_begin_us);
-            quick_render_skip_next = stream_session_active.loadAcquire() != 0 &&
-                render_pending_during_cycle.loadAcquire() > 1 &&
-                quick_begin_wait_last_us > 1500 ? 1 : 0;
+            return;
         }
-    }
+        quick_need_render.storeRelaxed(0);
+        const qint64 quick_begin_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+        if (!quick_frame)
+            beginFrame();
+        const qint64 quick_begin_after_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+        if (quick_begin_after_us >= quick_begin_begin_us)
+            logQuickBeginFrameStats(quick_begin_after_us, quick_begin_after_us - quick_begin_begin_us);
+        if (quick_frame) {
+            const qint64 quick_render_call_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+            if (render_backend == RenderBackend::OpenGL)
+                clearQuickOpenGLTarget(quick_fbo);
+            quick_render->render();
+            const qint64 quick_render_call_after_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+            if (quick_render_call_after_us >= quick_render_call_begin_us)
+                logQuickRenderStats(quick_render_call_after_us, quick_render_call_after_us - quick_render_call_begin_us);
+        }
+        const qint64 quick_end_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+        endFrame();
+        const qint64 quick_end_after_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+        if (quick_end_after_us >= quick_end_begin_us)
+            logQuickEndFrameStats(quick_end_after_us, quick_end_after_us - quick_end_begin_us);
+        quick_render_skip_next = stream_session_active.loadAcquire() != 0 &&
+            render_pending_during_cycle.loadAcquire() > 1 &&
+            quick_begin_wait_last_us > 1500 ? 1 : 0;
+    };
+    if (render_backend == RenderBackend::OpenGL)
+        render_quick_scene();
 
     const qint64 start_frame_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
     const int queue_depth_before_start = snapshotQueueDepth();
@@ -6972,7 +6290,8 @@ void QmlMainWindow::render()
                             render_active.loadAcquire() != 0,
                             snapshotRenderScheduleState().first,
                             snapshotRenderScheduleState().second);
-        finalize_render();
+        // 原来这里调用 finalize_render() 后继续往下渲染，函数末尾又收尾一次（重复收尾）；
+        // 渲染照常继续，只在末尾收尾
     }
     const qint64 last_present_complete_us = this->last_present_complete_us.loadAcquire();
     if (last_present_complete_us > 0 && start_frame_begin_us >= last_present_complete_us) {
@@ -6983,11 +6302,8 @@ void QmlMainWindow::render()
             present_interval_us > 0 &&
             swap_to_start_gap_us <= (present_interval_us * 2);
         if (update_swap_to_start_gap_estimate) {
-            const qint64 prior_swap_to_start_gap_estimate_us = this->swap_to_start_gap_estimate_us.loadAcquire();
-            const qint64 next_swap_to_start_gap_estimate_us = prior_swap_to_start_gap_estimate_us > 0
-                ? ((prior_swap_to_start_gap_estimate_us * 7) + swap_to_start_gap_us) / 8
-                : swap_to_start_gap_us;
-            this->swap_to_start_gap_estimate_us.storeRelease(next_swap_to_start_gap_estimate_us);
+            this->swap_to_start_gap_estimate_us.storeRelease(
+                ema8(this->swap_to_start_gap_estimate_us.loadAcquire(), swap_to_start_gap_us));
         }
     }
     struct pl_swapchain_frame sw_frame = {};
@@ -7057,11 +6373,8 @@ void QmlMainWindow::render()
                           render_schedule_state.first,
                           render_schedule_state.second);
         if (!start_frame_backlogged && present_interval_us > 0 && start_frame_block_us <= (present_interval_us * 2)) {
-            const qint64 prior_estimate_us = start_frame_block_estimate_us.loadAcquire();
-            const qint64 next_estimate_us = prior_estimate_us > 0
-                ? ((prior_estimate_us * 7) + start_frame_block_us) / 8
-                : start_frame_block_us;
-            start_frame_block_estimate_us.storeRelease(next_estimate_us);
+            start_frame_block_estimate_us.storeRelease(
+                ema8(start_frame_block_estimate_us.loadAcquire(), start_frame_block_us));
         }
     }
     const qint64 render_to_start_frame_us = start_frame_begin_us;
@@ -7107,11 +6420,8 @@ void QmlMainWindow::render()
             logLatencyStats("start_frame_to_submit", submit_ready_us - start_frame_us);
             const qint64 render_submit_us = submit_ready_us - start_frame_us;
             if (!backlog_active && present_interval_us > 0 && render_submit_us <= (present_interval_us * 2)) {
-                const qint64 prior_render_submit_estimate_us = this->render_submit_estimate_us.loadAcquire();
-                const qint64 next_render_submit_estimate_us = prior_render_submit_estimate_us > 0
-                    ? ((prior_render_submit_estimate_us * 7) + render_submit_us) / 8
-                    : render_submit_us;
-                this->render_submit_estimate_us.storeRelease(next_render_submit_estimate_us);
+                this->render_submit_estimate_us.storeRelease(
+                    ema8(this->render_submit_estimate_us.loadAcquire(), render_submit_us));
             }
         }
         const bool use_deferred_swap = present &&
@@ -7252,14 +6562,7 @@ void QmlMainWindow::render()
                 if (render_us > 0 && swap_us >= render_us)
                     logLatencyStats("render_to_swap", swap_us - render_us);
                 // Update exponential moving average of submit+swap cost so we sleep for right amount in throttle
-                {
-                    const qint64 observed = swap_us - submit_begin_us;
-                    if (observed > 0) {
-                        const long long prev = g_submit_swap_est_us.load(std::memory_order_acquire);
-                        const long long next = static_cast<long long>(((prev * 7ll) + observed) / 8ll);
-                        g_submit_swap_est_us.store(next, std::memory_order_release);
-                    }
-                }
+                updateSubmitSwapEstimate(swap_us - submit_begin_us);
                 logPresentCompletionStats(swap_us,
                                           submit_begin_us,
                                           swap_us,
@@ -7300,37 +6603,8 @@ void QmlMainWindow::render()
         target_csp.hdr.min_luma = 0.0f;
     }
 
-    if(target_trc)
-        hint.transfer = static_cast<pl_color_transfer>(target_trc);
-
-    if(target_prim)
-    {
-        hint.primaries = static_cast<pl_color_primaries>(target_prim);
-        hint.hdr.prim = *pl_raw_primaries_get(hint.primaries);
-    }
-
-    if(target_peak)
-        hint.hdr.max_luma = target_peak;
-
-    switch(target_contrast)
-    {
-        case -1:
-            hint.hdr.min_luma = 1e-7;
-            break;
-        case 0:
-            hint.hdr.min_luma = target_csp.hdr.min_luma;
-            break;
-        default:
-            // Infer max_luma for current pl_color_space
-            struct pl_nominal_luma_params hint_params = {};
-            hint_params.color = &hint;
-            hint_params.metadata = PL_HDR_METADATA_HDR10;
-            hint_params.scaling = PL_HDR_NITS;
-            hint_params.out_max = &hint.hdr.max_luma;
-            pl_color_space_nominal_luma_ex(&hint_params);
-            hint.hdr.min_luma = hint.hdr.max_luma / (float)target_contrast;
-            break;
-    }
+    applyDisplayTargetOverrides(&hint, target_trc, target_prim, target_peak, target_contrast,
+                                target_csp.hdr.min_luma, false);
     const qint64 render_setup_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
     const int queue_depth_before_render_setup = [&]() {
         QMutexLocker locker(&placebo_state_mutex);
@@ -7381,73 +6655,10 @@ void QmlMainWindow::render()
     };
     target_frame.overlays = &overlay;
     target_frame.num_overlays = 1;
-    if(target_prim)
-    {
-        target_frame.color.primaries = static_cast<pl_color_primaries>(target_prim);
-        target_frame.color.hdr.prim = *pl_raw_primaries_get(target_frame.color.primaries);
-    }
-
-    if(target_trc)
-        target_frame.color.transfer = static_cast<pl_color_transfer>(target_trc);
-
-    if(target_peak && !target_frame.color.hdr.max_luma)
-    {
-        target_frame.color.hdr.max_luma = target_peak;
-    }
-    if(!target_frame.color.hdr.min_luma)
-    {
-        switch(target_contrast)
-        {
-            case -1:
-                target_frame.color.hdr.min_luma = 1e-7;
-                break;
-            case 0:
-                target_frame.color.hdr.min_luma = target_csp.hdr.min_luma;
-                break;
-            default:
-                // Infer max_luma for current pl_color_space
-                struct pl_nominal_luma_params target_params = {};
-                target_params.color = &target_frame.color;
-                target_params.metadata = PL_HDR_METADATA_HDR10;
-                target_params.scaling = PL_HDR_NITS;
-                target_params.out_max = &target_frame.color.hdr.max_luma;
-                pl_color_space_nominal_luma_ex(&target_params);
-                target_frame.color.hdr.min_luma = target_frame.color.hdr.max_luma / (float)target_contrast;
-                break;
-        }
-    }
-    if (quick_need_render.loadRelaxed()) {
-        const bool quick_skip_next = stream_session_active.loadAcquire() != 0 && quick_render_skip_next != 0;
-        if (quick_skip_next && !quick_frame) {
-            quick_render_skip_next = 0;
-            quick_need_render.storeRelaxed(1);
-        } else {
-            quick_need_render.storeRelaxed(0);
-            const qint64 quick_begin_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
-            if (!quick_frame)
-                beginFrame();
-            const qint64 quick_begin_after_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
-            if (quick_begin_after_us >= quick_begin_begin_us)
-                logQuickBeginFrameStats(quick_begin_after_us, quick_begin_after_us - quick_begin_begin_us);
-            if (quick_frame) {
-                const qint64 quick_render_call_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
-                if (render_backend == RenderBackend::OpenGL)
-                    clearQuickOpenGLTarget(quick_fbo);
-                quick_render->render();
-                const qint64 quick_render_call_after_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
-                if (quick_render_call_after_us >= quick_render_call_begin_us)
-                    logQuickRenderStats(quick_render_call_after_us, quick_render_call_after_us - quick_render_call_begin_us);
-            }
-            const qint64 quick_end_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
-            endFrame();
-            const qint64 quick_end_after_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
-            if (quick_end_after_us >= quick_end_begin_us)
-                logQuickEndFrameStats(quick_end_after_us, quick_end_after_us - quick_end_begin_us);
-            quick_render_skip_next = stream_session_active.loadAcquire() != 0 &&
-                render_pending_during_cycle.loadAcquire() > 1 &&
-                quick_begin_wait_last_us > 1500 ? 1 : 0;
-        }
-    }
+    applyDisplayTargetOverrides(&target_frame.color, target_trc, target_prim, target_peak, target_contrast,
+                                target_csp.hdr.min_luma, true);
+    if (render_backend != RenderBackend::OpenGL)
+        render_quick_scene();
 
     {
     const qint64 render_setup_after_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
@@ -7542,9 +6753,14 @@ void QmlMainWindow::render()
         }
     }
     const struct pl_hook *active_hooks[] = {fsrcnnx_hook};
+    // 选中的 hook 变化时才输出 "Activating ..." 日志，避免逐帧刷屏
+    const bool upscaler_changed = fsrcnnx_hook != last_logged_upscaler_hook;
+    last_logged_upscaler_hook = fsrcnnx_hook;
     if (fsrcnnx_hook) {
         params.hooks = active_hooks;
         params.num_hooks = 1;
+    }
+    if (fsrcnnx_hook && upscaler_changed) {
         switch (video_preset) {
         case VideoPreset::HighQualitySpatial:
             if (fsrcnnx_hook == fsr_hook)
@@ -7693,11 +6909,6 @@ bool QmlMainWindow::handleShortcut(QKeyEvent *event)
     }
 }
 
-bool QmlMainWindow::amdCard() const
-{
-    return amd_card;
-}
-
 bool QmlMainWindow::nvidiaCard() const
 {
     return nvidia_card;
@@ -7762,10 +6973,7 @@ bool QmlMainWindow::event(QEvent *event)
             event->ignore();
             return true;
         }
-        if (quick_render->thread() == QThread::currentThread())
-            destroySwapchain();
-        else
-            QMetaObject::invokeMethod(quick_render, std::bind(&QmlMainWindow::destroySwapchain, this), Qt::BlockingQueuedConnection);
+        runOnObjectThreadBlocking(quick_render, [this]() { destroySwapchain(); });
         break;
     default:
         break;
@@ -7778,10 +6986,7 @@ bool QmlMainWindow::event(QEvent *event)
         if (isExposed())
             updateSwapchain();
         else
-            if (quick_render->thread() == QThread::currentThread())
-                destroySwapchain();
-            else
-                QMetaObject::invokeMethod(quick_render, std::bind(&QmlMainWindow::destroySwapchain, this), Qt::BlockingQueuedConnection);
+            runOnObjectThreadBlocking(quick_render, [this]() { destroySwapchain(); });
         break;
     case QEvent::Move:
         if(!session && isWindowAdjustable())

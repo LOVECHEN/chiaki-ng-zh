@@ -99,34 +99,39 @@ MacWakeSleep::MacWakeSleep(QmlBackend *backend)
     if ( root_port == 0 )
     {
         qCCritical(chiakiGui) << "IORegisterForSystemPower failed";
+        // 注册失败时 notifyPortRef 不可用，不能再取它的 run loop source
+        notifyPortRef = nullptr;
+        notifierObject = 0;
+        return;
     }
     
     // add the notification port to the application runloop
-    CFRunLoopAddSource( CFRunLoopGetCurrent(),
-            IONotificationPortGetRunLoopSource(notifyPortRef), kCFRunLoopCommonModes );
+    if ( notifyPortRef )
+        CFRunLoopAddSource( CFRunLoopGetCurrent(),
+                IONotificationPortGetRunLoopSource(notifyPortRef), kCFRunLoopCommonModes );
 }
 
 MacWakeSleep::~MacWakeSleep()
 {
     // we no longer want sleep notifications:
     // remove the sleep notification port from the application runloop
-
-    CFRunLoopRemoveSource( CFRunLoopGetCurrent(),
-
-                           IONotificationPortGetRunLoopSource(notifyPortRef),
-
-                           kCFRunLoopCommonModes );
+    if ( notifyPortRef )
+        CFRunLoopRemoveSource( CFRunLoopGetCurrent(),
+                               IONotificationPortGetRunLoopSource(notifyPortRef),
+                               kCFRunLoopCommonModes );
 
     // deregister for system sleep notifications
-    IODeregisterForSystemPower( &notifierObject );
+    if ( notifierObject )
+        IODeregisterForSystemPower( &notifierObject );
 
     // IORegisterForSystemPower implicitly opens the Root Power Domain IOService
-
     // so we close it here
-    IOServiceClose( root_port );
+    if ( root_port )
+        IOServiceClose( root_port );
 
     // destroy the notification port allocated by IORegisterForSystemPower
-    IONotificationPortDestroy( notifyPortRef );
+    if ( notifyPortRef )
+        IONotificationPortDestroy( notifyPortRef );
 }
 
 void MacWakeSleep::simulateUserActivity()

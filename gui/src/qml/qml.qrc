@@ -22,6 +22,19 @@
     <file>ControllerMappingDialog.qml</file>
     <file>AutoConnectView.qml</file>
     <file>PsnView.qml</file>
+    <file>SettingsOverlay.qml</file>
+    <file>MessageDialogBase.qml</file>
+    <file>HintButton.qml</file>
+    <file>HintTabButton.qml</file>
+    <file>StreamMenuContent.qml</file>
+    <file>SessionStopForm.qml</file>
+    <file>LogDialog.qml</file>
+    <file>PsnWebAuthView.qml</file>
+    <file>PsnExternalUrlForm.qml</file>
+    <file>SettingLabel.qml</file>
+    <file>DefaultHint.qml</file>
+    <file>ValueSlider.qml</file>
+    <file>FocusNav.js</file>
     <file>controls/Button.qml</file>
     <file>controls/CheckBox.qml</file>
     <file>controls/ComboBox.qml</file>

@@ -21,14 +21,12 @@ DialogView {
         let psnId = onlineId.visible ? onlineId.text.trim() : accountId.text.trim();
         let registerOk = Chiaki.registerHost(hostField.text.trim(), psnId, pin.text.trim(), cpin.text.trim(), hostField.text.trim() == "255.255.255.255", consoleButtons.checkedButton.target, function(msg, ok, done) {
             if (!done)
-                logArea.text += msg + "\n";
+                logDialog.append(msg);
             else
-                logDialog.standardButtons = Dialog.Close;
+                logDialog.finish();
         });
-        if (registerOk) {
-            logArea.text = "";
-            logDialog.open();
-        }
+        if (registerOk)
+            logDialog.start();
     }
 
     Item {
@@ -80,12 +78,7 @@ DialogView {
                 echoMode: Chiaki.settings.streamerMode ? TextInput.Password : TextInput.Normal
                 placeholderText: qsTr("base64")
                 Layout.preferredWidth: 400 - loginButton.width - 10
-                KeyNavigation.priority: {
-                    if(readOnly)
-                        KeyNavigation.BeforeItem
-                    else
-                        KeyNavigation.AfterItem
-                }
+                KeyNavigation.priority: readOnly ? KeyNavigation.BeforeItem : KeyNavigation.AfterItem
                 KeyNavigation.up: hostField
                 KeyNavigation.right: loginButton
                 KeyNavigation.down: pin
@@ -140,13 +133,9 @@ DialogView {
                 validator: RegularExpressionValidator { regularExpression: /[0-9]{8}/ }
                 Layout.preferredWidth: 400
                 echoMode: Chiaki.settings.streamerMode ? TextInput.Password : TextInput.Normal
-                KeyNavigation.priority: {
-                    if(readOnly)
-                        KeyNavigation.BeforeItem
-                    else
-                        KeyNavigation.AfterItem
-                }
-                KeyNavigation.up: accountId
+                KeyNavigation.priority: readOnly ? KeyNavigation.BeforeItem : KeyNavigation.AfterItem
+                // PS4 < 7.0 时 accountId 不可见，向上应回到 onlineId
+                KeyNavigation.up: onlineId.visible ? onlineId : accountId
             }
 
             Label {
@@ -204,55 +193,10 @@ DialogView {
         }
 
         Item {
-            Dialog {
+            LogDialog {
                 id: logDialog
-                parent: Overlay.overlay
-                x: Math.round((root.width - width) / 2)
-                y: Math.round((root.height - height) / 2)
                 title: qsTr("Register Console")
-                modal: true
-                closePolicy: Popup.NoAutoClose
-                standardButtons: Dialog.Cancel
-                Material.roundedScale: Material.MediumScale
-                onOpened: logArea.forceActiveFocus(Qt.TabFocusReason)
                 onClosed: stack.pop();
-
-                Flickable {
-                    id: logFlick
-                    implicitWidth: 600
-                    implicitHeight: 400
-                    clip: true
-                    contentWidth: logArea.contentWidth
-                    contentHeight: logArea.contentHeight
-                    flickableDirection: Flickable.AutoFlickIfNeeded
-                    ScrollBar.vertical: ScrollBar {
-                        id: logScrollbar
-                        policy: ScrollBar.AlwaysOn
-                        visible: logFlick.contentHeight > logFlick.implicitHeight
-                    }
-
-                    Label {
-                        id: logArea
-                        width: logFlick.width
-                        wrapMode: TextEdit.Wrap
-                        Keys.onReturnPressed: if (logDialog.standardButtons == Dialog.Close) logDialog.close()
-                        Keys.onEscapePressed: logDialog.close()
-                        Keys.onPressed: (event) => {
-                            switch (event.key) {
-                            case Qt.Key_Up:
-                                if(logScrollbar.position > 0.001)
-                                    logFlick.flick(0, 500);
-                                event.accepted = true;
-                                break;
-                            case Qt.Key_Down:
-                                if(logScrollbar.position < 1.0 - logScrollbar.size - 0.001)
-                                    logFlick.flick(0, -500);
-                                event.accepted = true;
-                                break;
-                            }
-                        }
-                    }
-                }
             }
         }
 

@@ -10,10 +10,11 @@ Rectangle {
     property bool cancelling: false
     property bool textVisible: true
     property bool registOnly: false
-    property list<Item> restoreFocusItems
+    // 由 StackView 激活与 closeTimer 控制 infoLabel 是否参与显示（不打断 visible 绑定）
+    property bool infoShown: true
     color: "black"
 
-    StackView.onActivated: infoLabel.visible = false
+    StackView.onActivated: infoShown = false
 
     function stop() {
         if (!allowClose)
@@ -24,18 +25,13 @@ Rectangle {
         Chiaki.psnCancel(false);
     }
 
+    // 输入抓取与焦点恢复栈统一由 Main.qml 维护
     function grabInput(item) {
-        Chiaki.window.grabInput();
-        restoreFocusItems.push(Window.window.activeFocusItem);
-        if (item)
-            item.forceActiveFocus(Qt.TabFocusReason);
+        root.grabInput(item);
     }
 
     function releaseInput() {
-        Chiaki.window.releaseInput();
-        let item = restoreFocusItems.pop();
-        if (item && item.visible)
-            item.forceActiveFocus(Qt.TabFocusReason);
+        root.releaseInput();
     }
 
     Keys.onEscapePressed: view.stop()
@@ -56,7 +52,7 @@ Rectangle {
         id: infoLabel
         anchors.centerIn: parent
         opacity: textVisible ? 1.0: 0.0
-        visible: opacity
+        visible: view.infoShown && opacity
         text: qsTr("Establishing connection with console over PSN ...")
         Behavior on opacity { NumberAnimation { duration: 250 } }
     }
@@ -87,7 +83,7 @@ Rectangle {
             visible: opacity
             text: {
                 var typeString = registOnly ? qsTr("automatic registration") : qsTr("remote connection via PSN")
-                qsTr("Press %1 to cancel %2").arg(Chiaki.controllers.length ? (root.controllerButton("circle").includes("deck") ? "B" : "Circle") : "escape or right-click").arg(typeString)
+                qsTr("Press %1 to cancel %2").arg(Chiaki.controllers.length ? (root.controllerButton("circle").includes("deck") ? "B" : qsTr("Circle")) : qsTr("escape or right-click")).arg(typeString)
             }
         }
 
@@ -126,7 +122,7 @@ Rectangle {
         running: true
         onTriggered: {
             view.allowClose = true
-            infoLabel.visible = infoLabel.opacity
+            view.infoShown = true
         }
     }
 
@@ -147,6 +143,7 @@ Rectangle {
         closePolicy: Popup.NoAutoClose
         standardButtons: Dialog.Ok | Dialog.Cancel
         onAboutToShow: {
+            pinField.text = "";
             standardButton(Dialog.Ok).enabled = Qt.binding(function() {
                 return pinField.acceptableInput;
             });
@@ -233,7 +230,8 @@ Rectangle {
         {
             errorTitleLabel.text = title;
             errorTextLabel.text = text;
-            closeTimer.start();
+            // 出错后 2 秒返回主界面（closeTimer 会重新允许“取消”，不应在此启动）
+            failTimer.start();
         }
 
         function onSessionPinDialogRequested() 

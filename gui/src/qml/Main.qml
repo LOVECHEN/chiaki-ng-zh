@@ -45,94 +45,69 @@ Item {
             showRegistDialog(host, ps5);
     }
 
-    function openDisplaySettings() {
-        useSeparateStreamSettingsWindows = preferSeparateStreamSettingsWindows;
-        const loader = useSeparateStreamSettingsWindows ? separateDisplaySettingsLoader : displaySettingsLoader;
-        if(loader.status == Loader.Ready)
-        {
-            if(placeboSettingsRect.opacity || displaySettingsRect.opacity || colorMappingSettingsRect.opacity)
-                closeDialog();
-            displaySettingsRect.opacity = 0.8;
-            grabInput(loader);
-            if (!loader.item.restoreFocusItem) {
-                let item = loader.item.mainItem.nextItemInFocusChain();
-                if (item)
-                    item.forceActiveFocus(Qt.TabFocusReason);
-            } else {
-                loader.item.restoreFocusItem.forceActiveFocus(Qt.TabFocusReason);
-                loader.item.restoreFocusItem = null;
-            }
-        }
+    readonly property bool anySettingsOverlayShown: displayOverlay.shown || placeboOverlay.shown || colorMappingOverlay.shown
+    // PSN 远程连接凭据是否齐全
+    readonly property bool psnLinked: !!(Chiaki.settings.psnRefreshToken && Chiaki.settings.psnAuthToken && Chiaki.settings.psnAuthTokenExpiry && Chiaki.settings.psnAccountId)
+
+    // 若仍需询问且未连接 PSN，则弹出“是否连接 PSN”提醒
+    function askRemotePlayIfNeeded() {
+        if (!Chiaki.settings.remotePlayAsk)
+            return;
+        if (psnLinked)
+            Chiaki.settings.remotePlayAsk = false;
+        else
+            showRemindDialog(qsTr("Remote Play via PSN"), qsTr("Would you like to connect to PSN?\nThis enables:\n- Automatic registration\n- Playing outside of your home network without port forwarding?") + "\n\n" + qsTr("(Note: If you select no now and want to do this later, go to the Config section of the settings.)"), true, () => showPSNTokenDialog(false));
     }
-    function openPlaceboSettings() {
-        if (!displaySettingsRect.opacity && !placeboSettingsRect.opacity && !colorMappingSettingsRect.opacity)
-            useSeparateStreamSettingsWindows = preferSeparateStreamSettingsWindows;
-        const loader = useSeparateStreamSettingsWindows ? separatePlaceboSettingsLoader : placeboSettingsLoader;
-        if(loader.status == Loader.Ready)
-        {
-            if(placeboSettingsRect.opacity || displaySettingsRect.opacity || colorMappingSettingsRect.opacity)
-                closeDialog();
-            placeboSettingsRect.opacity = 0.8;
-            grabInput(loader);
-            if (!loader.item.restoreFocusItem) {
-                let item = loader.item.mainItem.nextItemInFocusChain();
-                if (item)
-                    item.forceActiveFocus(Qt.TabFocusReason);
-            } else {
-                loader.item.restoreFocusItem.forceActiveFocus(Qt.TabFocusReason);
-                loader.item.restoreFocusItem = null;
+
+    // 隐藏所有已显示的串流设置浮层并释放各自抓取的输入
+    function hideSettingsOverlays() {
+        const overlays = [displayOverlay, placeboOverlay, colorMappingOverlay];
+        for (let i = 0; i < overlays.length; ++i) {
+            if (overlays[i].shown) {
+                overlays[i].hide();
+                releaseInput();
             }
         }
+        useSeparateStreamSettingsWindows = false;
+    }
+
+    function showSettingsOverlay(overlay, separate) {
+        useSeparateStreamSettingsWindows = separate;
+        if (overlay.ensureLoaded())
+            overlay.show();
+        else
+            useSeparateStreamSettingsWindows = false;
+    }
+
+    function openDisplaySettings() {
+        hideSettingsOverlays();
+        showSettingsOverlay(displayOverlay, preferSeparateStreamSettingsWindows);
+    }
+
+    function openPlaceboSettings() {
+        const separate = anySettingsOverlayShown ? useSeparateStreamSettingsWindows : preferSeparateStreamSettingsWindows;
+        hideSettingsOverlays();
+        showSettingsOverlay(placeboOverlay, separate);
     }
 
     function closeDialog() {
-       if(displaySettingsRect.opacity) {
-        displaySettingsRect.opacity = 0.0;
-        const loader = useSeparateStreamSettingsWindows ? separateDisplaySettingsLoader : displaySettingsLoader;
-        loader.item.restoreFocusItem = Window.window.activeFocusItem;
-        releaseInput();
-        useSeparateStreamSettingsWindows = false;
-       }
-       else if(placeboSettingsRect.opacity) {
-        placeboSettingsRect.opacity = 0.0;
-        const loader = useSeparateStreamSettingsWindows ? separatePlaceboSettingsLoader : placeboSettingsLoader;
-        loader.item.restoreFocusItem = Window.window.activeFocusItem;
-        releaseInput();
-        useSeparateStreamSettingsWindows = false;
-       }
-       else if(colorMappingSettingsRect.opacity) {
-        releaseInput();
-        colorMappingSettingsRect.opacity = 0.0;
-        const loader = useSeparateStreamSettingsWindows ? separateColorMappingSettingsLoader : colorMappingSettingsLoader;
-        loader.item.restoreFocusItem = Window.window.activeFocusItem;
-        root.openPlaceboSettings();
-       }
-       else
-        stack.pop();
+        if (colorMappingOverlay.shown) {
+            // 色彩映射页返回到 Placebo 设置页
+            const separate = useSeparateStreamSettingsWindows;
+            colorMappingOverlay.hide();
+            releaseInput();
+            useSeparateStreamSettingsWindows = false;
+            showSettingsOverlay(placeboOverlay, separate);
+        }
+        else if (anySettingsOverlayShown)
+            hideSettingsOverlays();
+        else
+            stack.pop();
     }
 
     function showMainView() {
-        if(displaySettingsRect.opacity) {
-            displaySettingsRect.opacity = 0.0;
-            const loader = useSeparateStreamSettingsWindows ? separateDisplaySettingsLoader : displaySettingsLoader;
-            loader.item.restoreFocusItem = Window.window.activeFocusItem;
-            releaseInput();
-            useSeparateStreamSettingsWindows = false;
-        }
-        else if(placeboSettingsRect.opacity) {
-            placeboSettingsRect.opacity = 0.0;
-            const loader = useSeparateStreamSettingsWindows ? separatePlaceboSettingsLoader : placeboSettingsLoader;
-            loader.item.restoreFocusItem = Window.window.activeFocusItem;
-            releaseInput();
-            useSeparateStreamSettingsWindows = false;
-        }
-        else if(colorMappingSettingsRect.opacity) {
-            colorMappingSettingsRect.opacity = 0.0;
-            const loader = useSeparateStreamSettingsWindows ? separateColorMappingSettingsLoader : colorMappingSettingsLoader;
-            loader.item.restoreFocusItem = Window.window.activeFocusItem;
-            releaseInput();
-            useSeparateStreamSettingsWindows = false;
-        }
+        if (anySettingsOverlayShown)
+            hideSettingsOverlays();
         if (stack.depth > 1)
             stack.pop(stack.get(0));
         else
@@ -199,24 +174,9 @@ Item {
     }
 
     function showPlaceboColorMappingDialog() {
-        if(placeboSettingsRect.opacity)
-        {
-            root.closeDialog();
-            useSeparateStreamSettingsWindows = preferSeparateStreamSettingsWindows;
-            const loader = useSeparateStreamSettingsWindows ? separateColorMappingSettingsLoader : colorMappingSettingsLoader;
-            if(loader.status == Loader.Ready)
-            {
-                grabInput(loader);
-                colorMappingSettingsRect.opacity = 0.8;
-                if (!loader.item.restoreFocusItem) {
-                    let item = loader.item.mainItem.nextItemInFocusChain();
-                    if (item)
-                        item.forceActiveFocus(Qt.TabFocusReason);
-                } else {
-                    loader.item.restoreFocusItem.forceActiveFocus(Qt.TabFocusReason);
-                    loader.item.restoreFocusItem = null;
-                }
-            }
+        if (placeboOverlay.shown) {
+            hideSettingsOverlays();
+            showSettingsOverlay(colorMappingOverlay, preferSeparateStreamSettingsWindows);
         }
         else
             stack.push(placeboColorMappingDialogComponent);
@@ -234,8 +194,8 @@ Item {
         stack.push(steamShortcutDialogComponent, {fromReminder: fromReminder});
     }
 
-    function showPSNTokenDialog(psnurl, expired) {
-        stack.push(psnTokenDialogComponent, {psnurl: psnurl, expired: expired});
+    function showPSNTokenDialog(expired) {
+        stack.push(psnTokenDialogComponent, {expired: !!expired});
     }
 
     function showControllerMappingDialog() {
@@ -280,141 +240,31 @@ Item {
         }
     }
 
-    Rectangle {
-        id: placeboSettingsRect
-        opacity: 0.0
-        visible: opacity && !useSeparateStreamSettingsWindows
-        height: 650
-        width: 1200
-        anchors.top: parent.top
-        anchors.horizontalCenter: parent.horizontalCenter
-        color: Material.background
-        Loader {
-            anchors.fill: parent
-            id: placeboSettingsLoader
-            sourceComponent: placeboSettingsDialogComponent
-        }
-    }
-    Rectangle {
-        id: displaySettingsRect
-        opacity: 0.0
-        anchors.top: parent.top
-        anchors.horizontalCenter: parent.horizontalCenter
-        height: 500
-        width: 1200
-        visible: opacity && !useSeparateStreamSettingsWindows
-        color: Material.background
-        Loader {
-            anchors.fill: parent
-            id: displaySettingsLoader
-            sourceComponent: displaySettingsDialogComponent
-        }
-    }
-    Rectangle {
-        id: colorMappingSettingsRect
-        anchors.top: parent.top
-        anchors.horizontalCenter: parent.horizontalCenter
-        opacity: 0.0
-        height: 600
-        width: 1200
-        visible: opacity && !useSeparateStreamSettingsWindows
-        color: Material.background
-        Loader {
-            anchors.fill: parent
-            id: colorMappingSettingsLoader
-            sourceComponent: placeboColorMappingDialogComponent
-        }
+    SettingsOverlay {
+        id: placeboOverlay
+        dialogComponent: placeboSettingsDialogComponent
+        inlineHeight: 650
+        separate: root.useSeparateStreamSettingsWindows
+        onCloseRequested: root.closeDialog()
     }
 
-    Window {
-        id: separateDisplaySettingsWindow
-        visible: useSeparateStreamSettingsWindows && displaySettingsRect.opacity > 0.0
-        transientParent: Chiaki.window
-        flags: Qt.Dialog | Qt.FramelessWindowHint
-        color: Material.background
-        modality: Qt.NonModal
-        x: Math.round(root.mapToGlobal(0, 0).x)
-        y: Math.round(root.mapToGlobal(0, 0).y)
-        width: Math.round(root.width)
-        height: separateDisplaySettingsLoader.item ? Math.min(Math.round(root.height), Math.round(separateDisplaySettingsLoader.item.gridHeight + 140)) : 500
-        onVisibleChanged: if (visible) requestActivate()
-
-        Shortcut {
-            sequence: "Ctrl+O"
-            onActivated: root.closeDialog()
-        }
-
-        Shortcut {
-            sequence: StandardKey.Cancel
-            onActivated: root.closeDialog()
-        }
-
-        Loader {
-            anchors.fill: parent
-            id: separateDisplaySettingsLoader
-            sourceComponent: displaySettingsDialogComponent
-        }
+    SettingsOverlay {
+        id: displayOverlay
+        dialogComponent: displaySettingsDialogComponent
+        inlineHeight: 500
+        separate: root.useSeparateStreamSettingsWindows
+        separateWindowHeight: separateItem ? Math.min(Math.round(root.height), Math.round(separateItem.gridHeight + 140)) : 500
+        onCloseRequested: root.closeDialog()
     }
 
-    Window {
-        id: separatePlaceboSettingsWindow
-        visible: useSeparateStreamSettingsWindows && placeboSettingsRect.opacity > 0.0
-        transientParent: Chiaki.window
-        flags: Qt.Dialog | Qt.FramelessWindowHint
-        color: Material.background
-        modality: Qt.NonModal
-        x: Math.round(root.mapToGlobal(0, 0).x)
-        y: Math.round(root.mapToGlobal(0, 0).y)
-        width: Math.round(root.width)
-        height: Math.min(Math.round(root.height), 650)
-        onVisibleChanged: if (visible) requestActivate()
-
-        Shortcut {
-            sequence: "Ctrl+O"
-            onActivated: root.closeDialog()
-        }
-
-        Shortcut {
-            sequence: StandardKey.Cancel
-            onActivated: root.closeDialog()
-        }
-
-        Loader {
-            anchors.fill: parent
-            id: separatePlaceboSettingsLoader
-            sourceComponent: placeboSettingsDialogComponent
-        }
+    SettingsOverlay {
+        id: colorMappingOverlay
+        dialogComponent: placeboColorMappingDialogComponent
+        inlineHeight: 600
+        separate: root.useSeparateStreamSettingsWindows
+        onCloseRequested: root.closeDialog()
     }
 
-    Window {
-        id: separateColorMappingSettingsWindow
-        visible: useSeparateStreamSettingsWindows && colorMappingSettingsRect.opacity > 0.0
-        transientParent: Chiaki.window
-        flags: Qt.Dialog | Qt.FramelessWindowHint
-        color: Material.background
-        modality: Qt.NonModal
-        x: Math.round(root.mapToGlobal(0, 0).x)
-        y: Math.round(root.mapToGlobal(0, 0).y)
-        width: Math.round(root.width)
-        height: Math.min(Math.round(root.height), 600)
-        onVisibleChanged: if (visible) requestActivate()
-
-        Shortcut {
-            sequence: "Ctrl+O"
-            onActivated: root.closeDialog()
-        }
-
-        Shortcut {
-            sequence: StandardKey.Cancel
-            onActivated: root.closeDialog()
-        }
-
-        Loader {
-            anchors.fill: parent
-            id: separateColorMappingSettingsLoader
-            sourceComponent: placeboColorMappingDialogComponent
-        }
-    }
     Rectangle {
         anchors {
             bottom: parent.bottom
@@ -454,61 +304,18 @@ Item {
         }
     }
 
-    Dialog {
+    MessageDialogBase {
         id: infoDialog
-        property alias text: infoDialogLabel.text
-        property Item restoreFocusItem
-        parent: Overlay.overlay
-        x: Math.round((root.width - width) / 2)
-        y: Math.round((root.height - height) / 2)
-        modal: true
-        Material.roundedScale: Material.MediumScale
-        onOpened: infoDialogLabel.forceActiveFocus(Qt.TabFocusReason)
-        onClosed: {
-            if (restoreFocusItem)
-                restoreFocusItem.forceActiveFocus(Qt.TabFocusReason);
-            infoDialogLabel.focus = false;
-        }
+        onClosed: restoreFocus()
 
-        Component.onCompleted: {
-            header.horizontalAlignment = Text.AlignHCenter;
-            header.background = null;
-        }
-
-        ColumnLayout {
-            spacing: 20
-
-            Label {
-                id: infoDialogLabel
-                Keys.onEscapePressed: infoDialog.close()
-                Keys.onReturnPressed: infoDialog.close()
+        buttons: [
+            HintButton {
+                text: qsTr("OK")
+                Material.background: Material.accent
+                hintSource: root.controllerButton("cross")
+                onClicked: infoDialog.close()
             }
-
-            RowLayout {
-                Layout.alignment: Qt.AlignCenter
-
-                Button {
-                    text: qsTr("OK")
-                    Material.background: Material.accent
-                    flat: true
-                    leftPadding: 50
-                    onClicked: infoDialog.close()
-                    Material.roundedScale: Material.SmallScale
-
-                    Image {
-                        anchors {
-                            left: parent.left
-                            verticalCenter: parent.verticalCenter
-                            leftMargin: 12
-                        }
-                        width: 28
-                        height: 28
-                        sourceSize: Qt.size(width, height)
-                        source: root.controllerButton("cross")
-                    }
-                }
-            }
-        }
+        ]
     }
 
     ConfirmDialog {

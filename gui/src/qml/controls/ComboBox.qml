@@ -6,6 +6,8 @@ ComboBox {
     property bool firstInFocusChain: false
     property bool lastInFocusChain: false
     implicitContentWidthPolicy: ComboBox.WidestText
+    // 弹层打开时让方向键交给弹层处理，关闭时优先走 KeyNavigation
+    KeyNavigation.priority: popup.visible ? KeyNavigation.AfterItem : KeyNavigation.BeforeItem
 
     Keys.onPressed: (event) => {
         switch (event.key) {

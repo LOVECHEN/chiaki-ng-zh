@@ -5,7 +5,6 @@ import QtQuick.Controls.Material
 CheckBox {
     property bool firstInFocusChain: false
     property bool lastInFocusChain: false
-    property bool sendOutput: false
 
     Keys.onPressed: (event) => {
         switch (event.key) {
@@ -14,8 +13,7 @@ CheckBox {
                 let item = nextItemInFocusChain(false);
                 if (item)
                     item.forceActiveFocus(Qt.TabFocusReason);
-                if(!sendOutput)
-                    event.accepted = true;
+                event.accepted = true;
             }
             break;
         case Qt.Key_Down:
@@ -23,13 +21,14 @@ CheckBox {
                 let item = nextItemInFocusChain();
                 if (item)
                     item.forceActiveFocus(Qt.TabFocusReason);
-                if(!sendOutput)
-                    event.accepted = true;
+                event.accepted = true;
             }
             break;
         case Qt.Key_Return:
             if (visualFocus) {
+                // toggle() 不会发出 toggled()，手动补发，保证 onToggled 的使用方能写入设置
                 toggle();
+                toggled();
                 clicked();
             }
             event.accepted = true;

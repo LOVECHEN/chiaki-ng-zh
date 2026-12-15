@@ -1,9 +1,7 @@
-import QtCore
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls
 import QtQuick.Controls.Material
-import QtQuick.Dialogs
 
 import org.streetpea.chiaking
 
@@ -29,8 +27,7 @@ DialogView {
             rowSpacing: 10
             columnSpacing: 20
 
-            Label {
-                Layout.alignment: Qt.AlignRight
+            SettingLabel {
                 text: qsTr("Target Primaries:")
             }
 
@@ -42,13 +39,11 @@ DialogView {
                 onActivated: index => Chiaki.settings.displayTargetPrim = index
             }
 
-            Label {
-                Layout.alignment: Qt.AlignRight
+            DefaultHint {
                 text: qsTr("(Auto)")
             }
 
-            Label {
-                Layout.alignment: Qt.AlignRight
+            SettingLabel {
                 text: qsTr("Target Transfer Characteristics:")
             }
 
@@ -59,13 +54,11 @@ DialogView {
                 onActivated: index => Chiaki.settings.displayTargetTrc = index
             }
 
-            Label {
-                Layout.alignment: Qt.AlignRight
+            DefaultHint {
                 text: qsTr("(Auto)")
             }
 
-            Label {
-                Layout.alignment: Qt.AlignRight
+            SettingLabel {
                 text: qsTr("Target Peak:")
             }
 
@@ -87,18 +80,16 @@ DialogView {
                 }
             }
 
-            Label {
-                Layout.alignment: Qt.AlignRight
+            DefaultHint {
                 text: qsTr("(Auto)")
             }
 
-            Label {
-                Layout.alignment: Qt.AlignRight
+            SettingLabel {
                 text: qsTr("Target Peak Value:")
                 visible: targetPeakChoice.currentIndex == 1
             }
             
-            C.Slider {
+            ValueSlider {
                 id: targetPeakValue
                 Layout.preferredWidth: 250
                 from: 10
@@ -107,25 +98,16 @@ DialogView {
                 value: Chiaki.settings.displayTargetPeak
                 onMoved: Chiaki.settings.displayTargetPeak = value
 
-                Label {
-                    anchors {
-                        left: parent.right
-                        verticalCenter: parent.verticalCenter
-                        leftMargin: 10
-                    }
-                    text: parent.value + qsTr(" nits")
-                }
                 visible: targetPeakChoice.currentIndex == 1
+                valueText: value + qsTr(" nits")
             }
 
-            Label {
-                Layout.alignment: Qt.AlignRight
+            DefaultHint {
                 text: qsTr("(1000 nits)")
                 visible: targetPeakChoice.currentIndex == 1
             }
 
-            Label {
-                Layout.alignment: Qt.AlignRight
+            SettingLabel {
                 text: qsTr("Target Contrast:")
             }
 
@@ -152,18 +134,16 @@ DialogView {
                 }
             }
 
-            Label {
-                Layout.alignment: Qt.AlignRight
+            DefaultHint {
                 text: qsTr("(Auto)")
             }
 
-            Label {
-                Layout.alignment: Qt.AlignRight
+            SettingLabel {
                 text: qsTr("Target Contrast Value:")
                 visible: targetContrastChoice.currentIndex == 2
             }
             
-            C.Slider {
+            ValueSlider {
                 id: targetContrastValue
                 Layout.preferredWidth: 250
                 from: 10
@@ -172,20 +152,12 @@ DialogView {
                 value: Chiaki.settings.displayTargetContrast
                 onMoved: Chiaki.settings.displayTargetContrast = value
 
-                Label {
-                    anchors {
-                        left: parent.right
-                        verticalCenter: parent.verticalCenter
-                        leftMargin: 10
-                    }
-                    text: parent.value
-                }
                 visible: targetContrastChoice.currentIndex == 2
                 lastInFocusChain: true
+                valueText: value
             }
 
-            Label {
-                Layout.alignment: Qt.AlignRight
+            DefaultHint {
                 visible: targetContrastChoice.currentIndex == 2
                 text: qsTr("(1000)")
             }

@@ -17,29 +17,22 @@ DialogView {
     buttonEnabled: name.text.trim() && !opening
     function close() {
         root.closeDialog();
-        if(dialog.fromReminder && Chiaki.settings.remotePlayAsk)
-        {
-            if(!Chiaki.settings.psnRefreshToken || !Chiaki.settings.psnAuthToken || !Chiaki.settings.psnAuthTokenExpiry || !Chiaki.settings.psnAccountId)
-                root.showRemindDialog(qsTr("Remote Play via PSN"), qsTr("Would you like to connect to PSN?\nThis enables:\n- Automatic registration\n- Playing outside of your home network without port forwarding?") + "\n\n" + qsTr("(Note: If you select no now and want to do this later, go to the Config section of the settings.)"), true, () => root.showPSNTokenDialog(false));
-            else
-                Chiaki.settings.remotePlayAsk = false;
-        }
+        if(dialog.fromReminder)
+            root.askRemotePlayIfNeeded();
     }
     onAccepted: {
         opening = true;
-        logDialog.open();
+        logDialog.start();
         Chiaki.createSteamShortcut(name.text.trim(), options.text.trim(), function(msg, ok, done) {
             if(ok)
             {
                 succeeded = true;
                 Chiaki.settings.addSteamShortcutAsk = false;
             }
-            if (!done)
-                logArea.text += msg + "\n";
-            else
+            logDialog.append(msg);
+            if (done)
             {
-                logArea.text += msg + "\n";
-                logDialog.standardButtons = Dialog.Close;
+                logDialog.finish();
                 opening = false;
             }
         }, shortcutGrid.steamBasePath);
@@ -77,7 +70,7 @@ DialogView {
 
             C.TextField {
                 id: options
-                text: Chiaki.settings.currentProfile ? qsTr("--profile=") + Chiaki.settings.currentProfile : ""
+                text: Chiaki.settings.currentProfile ? "--profile=" + Chiaki.settings.currentProfile : ""
                 Layout.preferredWidth: 400
             }
 
@@ -92,8 +85,7 @@ DialogView {
                 text: shortcutGrid.steamBasePath
             }
 
-            Label {
-            }
+            Item { }
 
             C.Button {
                 id: choosePathButton
@@ -106,56 +98,10 @@ DialogView {
         }
 
         Item {
-            Dialog {
+            LogDialog {
                 id: logDialog
-                parent: Overlay.overlay
-                x: Math.round((root.width - width) / 2)
-                y: Math.round((root.height - height) / 2)
                 title: qsTr("Create non-Steam game")
-                modal: true
-                closePolicy: Popup.NoAutoClose
-                standardButtons: Dialog.Cancel
-                Material.roundedScale: Material.MediumScale
-                onOpened: logArea.forceActiveFocus(Qt.TabFocusReason)
                 onClosed: if(succeeded) { restartDialog.open(); }
-
-                Flickable {
-                    id: logFlick
-                    implicitWidth: 600
-                    implicitHeight: 400
-                    clip: true
-                    contentWidth: logArea.contentWidth
-                    contentHeight: logArea.contentHeight
-                    flickableDirection: Flickable.AutoFlickIfNeeded
-                    ScrollBar.vertical: ScrollBar {
-                        id: logScrollbar
-                        policy: ScrollBar.AlwaysOn
-                        visible: logFlick.contentHeight > logFlick.implicitHeight
-                    }
-
-                    Label {
-                        id: logArea
-                        width: logFlick.width
-                        height: logFlick.height
-                        wrapMode: Text.Wrap
-                        Keys.onReturnPressed: if (logDialog.standardButtons == Dialog.Close) logDialog.close()
-                        Keys.onEscapePressed: logDialog.close()
-                        Keys.onPressed: (event) => {
-                            switch (event.key) {
-                            case Qt.Key_Up:
-                                if(logScrollbar.position > 0.001)
-                                    logFlick.flick(0, 500);
-                                event.accepted = true;
-                                break;
-                            case Qt.Key_Down:
-                                if(logScrollbar.position < 1.0 - logScrollbar.size - 0.001)
-                                    logFlick.flick(0, -500);
-                                event.accepted = true;
-                                break;
-                            }
-                        }
-                    }
-                }
             }
         }
 

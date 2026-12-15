@@ -5,7 +5,6 @@ import QtQuick.Controls.Material
 
 import org.streetpea.chiaking
 
-import "controls" as C
 
 DialogView {
     property var consoleIndex

@@ -1,9 +1,7 @@
-import QtCore
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls
 import QtQuick.Controls.Material
-import QtQuick.Dialogs
 
 import org.streetpea.chiaking
 
@@ -12,6 +10,11 @@ import "controls" as C
 DialogView {
     id: dialog
     property string options_url: ""
+    // 页面级可见性中间量：同一行三个单元共用，减少重复绑定
+    readonly property bool showCustomPeakDetection: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
+    readonly property bool showCustomColorAdjustment: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
+    readonly property bool showCustomDeband: Chiaki.settings.placeboDebandEnabled && (Chiaki.settings.placeboDebandPreset == 0)
+    readonly property bool showCustomSigmoid: Chiaki.settings.placeboSigmoidEnabled && (Chiaki.settings.placeboSigmoidPreset == 0)
     title: qsTr("Placebo Renderer Settings")
     header: qsTr("* Defaults in () to right of value or marked with (Default)")
     buttonVisible: false
@@ -185,8 +188,7 @@ DialogView {
                     rowSpacing: 10
                     columnSpacing: 20
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Upscaler:")
                     }
 
@@ -198,90 +200,70 @@ DialogView {
                         onActivated: index => Chiaki.settings.placeboUpscaler = index
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(EwaLanczos)")
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Plane Upscaler:")
                     }
 
                     C.ComboBox {
                         Layout.preferredWidth: 400
-                        firstInFocusChain: true
                         model: [qsTr("Chosen Upscaler"), qsTr("Nearest"), qsTr("Bilinear"), qsTr("Oversample"), qsTr("Bicubic"), qsTr("Gaussian"), qsTr("Catmull Rom"), qsTr("Lanczos"), qsTr("EwaLanczos"), qsTr("EwaLanczosSharp"), qsTr("EwaLanczosSharpest")]
                         currentIndex: Chiaki.settings.placeboPlaneUpscaler
                         onActivated: index => Chiaki.settings.placeboPlaneUpscaler = index
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(Chosen Upscaler)")
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Downscaler:")
                     }
 
                     C.ComboBox {
                         Layout.preferredWidth: 400
-                        firstInFocusChain: true
                         model: [qsTr("Custom"), qsTr("Box"), qsTr("Hermite"), qsTr("Bilinear"), qsTr("Bicubic"), qsTr("Gaussian"), qsTr("Catmull Rom"), qsTr("Mitchell"), qsTr("Lanczos")]
                         currentIndex: Chiaki.settings.placeboDownscaler
                         onActivated: index => Chiaki.settings.placeboDownscaler = index
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(Hermite)")
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Plane Downscaler:")
                     }
 
                     C.ComboBox {
                         Layout.preferredWidth: 400
-                        firstInFocusChain: true
                         model: [qsTr("Chosen Downscaler"), qsTr("Box"), qsTr("Hermite"), qsTr("Bilinear"), qsTr("Bicubic"), qsTr("Gaussian"), qsTr("Catmull Rom"), qsTr("Mitchell"), qsTr("Lanczos")]
                         currentIndex: Chiaki.settings.placeboPlaneDownscaler
                         onActivated: index => Chiaki.settings.placeboPlaneDownscaler = index
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(Chosen Downscaler)")
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Anti-ringing Strength:")
                     }
 
-                    C.Slider {
+                    ValueSlider {
                         Layout.preferredWidth: 250
                         from: 0.00
                         to: 1.00
                         stepSize: 0.01
                         value: Chiaki.settings.placeboAntiringingStrength
                         onMoved: Chiaki.settings.placeboAntiringingStrength = value
-
-                        Label {
-                            anchors {
-                                left: parent.right
-                                verticalCenter: parent.verticalCenter
-                                leftMargin: 10
-                            }
-                            text: qsTr(parent.value.toFixed(2))
-                        }
+                        valueText: value.toFixed(2)
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(0.00)")
                     }
                 }
@@ -299,8 +281,7 @@ DialogView {
                     rowSpacing: 10
                     columnSpacing: 20
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Enable Deinterlace:")
                     }
 
@@ -309,13 +290,11 @@ DialogView {
                         onToggled: Chiaki.settings.placeboDeinterlaceEnabled = checked
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(no)")
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Preset:")
                         visible: Chiaki.settings.placeboDeinterlaceEnabled
                     }
@@ -329,14 +308,12 @@ DialogView {
                         onActivated: index => Chiaki.settings.placeboDeinterlacePreset = index
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(Default)")
                         visible: Chiaki.settings.placeboDeinterlaceEnabled
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Algorithm:")
                         visible: Chiaki.settings.placeboDeinterlaceEnabled
                     }
@@ -350,14 +327,12 @@ DialogView {
                         onActivated: index => Chiaki.settings.placeboDeinterlaceAlgorithm = index
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(Yadif)")
                         visible: Chiaki.settings.placeboDeinterlaceEnabled
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Skip spatial check:")
                         visible: Chiaki.settings.placeboDeinterlaceEnabled
                     }
@@ -370,8 +345,7 @@ DialogView {
                         Material.roundedScale: Material.SmallScale
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(no)")
                         visible: Chiaki.settings.placeboDeinterlaceEnabled
                     }
@@ -390,8 +364,7 @@ DialogView {
                     rowSpacing: 10
                     columnSpacing: 20
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Deband Enabled:")
                     }
 
@@ -402,13 +375,11 @@ DialogView {
                     }
 
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(Checked)")
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Deband Preset:")
                         visible: Chiaki.settings.placeboDebandEnabled
                     }
@@ -421,134 +392,93 @@ DialogView {
                         visible: Chiaki.settings.placeboDebandEnabled
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(Custom)")
                         visible: Chiaki.settings.placeboDebandEnabled
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Deband Iterations:")
-                        visible: Chiaki.settings.placeboDebandEnabled && (Chiaki.settings.placeboDebandPreset == 0)
+                        visible: dialog.showCustomDeband
                     }
 
-                    C.Slider {
+                    ValueSlider {
                         Layout.preferredWidth: 250
                         from: 0
                         to: 16
                         stepSize: 1
                         value: Chiaki.settings.placeboDebandIterations
                         onMoved: Chiaki.settings.placeboDebandIterations = value
-                        visible: Chiaki.settings.placeboDebandEnabled && (Chiaki.settings.placeboDebandPreset == 0)
-
-                        Label {
-                            anchors {
-                                left: parent.right
-                                verticalCenter: parent.verticalCenter
-                                leftMargin: 10
-                            }
-                            text: qsTr("%1").arg(parent.value)
-                        }
+                        visible: dialog.showCustomDeband
+                        valueText: qsTr("%1").arg(value)
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(1)")
-                        visible: Chiaki.settings.placeboDebandEnabled && (Chiaki.settings.placeboDebandPreset == 0)
+                        visible: dialog.showCustomDeband
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Deband Threshold:")
-                        visible: Chiaki.settings.placeboDebandEnabled && (Chiaki.settings.placeboDebandPreset == 0)
+                        visible: dialog.showCustomDeband
                     }
 
-                    C.Slider {
+                    ValueSlider {
                         Layout.preferredWidth: 250
                         from: 0.0
                         to: 1000.0
                         stepSize: 0.1
                         value: Chiaki.settings.placeboDebandThreshold
                         onMoved: Chiaki.settings.placeboDebandThreshold = value
-                        visible: Chiaki.settings.placeboDebandEnabled && (Chiaki.settings.placeboDebandPreset == 0)
-
-                        Label {
-                            anchors {
-                                left: parent.right
-                                verticalCenter: parent.verticalCenter
-                                leftMargin: 10
-                            }
-                            text: qsTr(parent.value.toFixed(1))
-                        }
+                        visible: dialog.showCustomDeband
+                        valueText: value.toFixed(1)
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(3.0)")
-                        visible: Chiaki.settings.placeboDebandEnabled && (Chiaki.settings.placeboDebandPreset == 0)
+                        visible: dialog.showCustomDeband
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Deband Radius:")
-                        visible: Chiaki.settings.placeboDebandEnabled && (Chiaki.settings.placeboDebandPreset == 0)
+                        visible: dialog.showCustomDeband
                     }
 
-                    C.Slider {
+                    ValueSlider {
                         Layout.preferredWidth: 250
                         from: 0.0
                         to: 1000.0
                         stepSize: 0.1
                         value: Chiaki.settings.placeboDebandRadius
                         onMoved: Chiaki.settings.placeboDebandRadius = value
-                        visible: Chiaki.settings.placeboDebandEnabled && (Chiaki.settings.placeboDebandPreset == 0)
-
-                        Label {
-                            anchors {
-                                left: parent.right
-                                verticalCenter: parent.verticalCenter
-                                leftMargin: 10
-                            }
-                            text: qsTr(parent.value.toFixed(1))
-                        }
+                        visible: dialog.showCustomDeband
+                        valueText: value.toFixed(1)
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(16.0)")
-                        visible: Chiaki.settings.placeboDebandEnabled && (Chiaki.settings.placeboDebandPreset == 0)
+                        visible: dialog.showCustomDeband
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Deband Grain:")
-                        visible: Chiaki.settings.placeboDebandEnabled && (Chiaki.settings.placeboDebandPreset == 0)
+                        visible: dialog.showCustomDeband
                     }
 
-                    C.Slider {
+                    ValueSlider {
                         Layout.preferredWidth: 250
                         from: 0.0
                         to: 1000.0
                         stepSize: 0.1
                         value: Chiaki.settings.placeboDebandGrain
                         onMoved: Chiaki.settings.placeboDebandGrain = value
-                        visible: Chiaki.settings.placeboDebandEnabled && (Chiaki.settings.placeboDebandPreset == 0)
-
-                        Label {
-                            anchors {
-                                left: parent.right
-                                verticalCenter: parent.verticalCenter
-                                leftMargin: 10
-                            }
-                            text: qsTr(parent.value.toFixed(1))
-                        }
+                        visible: dialog.showCustomDeband
+                        valueText: value.toFixed(1)
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(4.0)")
-                        visible: Chiaki.settings.placeboDebandEnabled && (Chiaki.settings.placeboDebandPreset == 0)
+                        visible: dialog.showCustomDeband
                     }
                 }
             }
@@ -565,8 +495,7 @@ DialogView {
                     rowSpacing: 10
                     columnSpacing: 20
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Sigmoidization Enabled:")
                     }
 
@@ -576,13 +505,11 @@ DialogView {
                         onToggled: Chiaki.settings.placeboSigmoidEnabled = checked
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(Checked)")
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Sigmoid Preset:")
                         visible: Chiaki.settings.placeboSigmoidEnabled
                     }
@@ -595,72 +522,51 @@ DialogView {
                         visible: Chiaki.settings.placeboSigmoidEnabled
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(Custom)")
                         visible: Chiaki.settings.placeboSigmoidEnabled
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Sigmoid Center:")
-                        visible: Chiaki.settings.placeboSigmoidEnabled && (Chiaki.settings.placeboSigmoidPreset == 0)
+                        visible: dialog.showCustomSigmoid
                     }
 
-                    C.Slider {
+                    ValueSlider {
                         Layout.preferredWidth: 250
                         from: 0.00
                         to: 1.00
                         stepSize: 0.01
                         value: Chiaki.settings.placeboSigmoidCenter
                         onMoved: Chiaki.settings.placeboSigmoidCenter = value
-                        visible: Chiaki.settings.placeboSigmoidEnabled && (Chiaki.settings.placeboSigmoidPreset == 0)
-
-                        Label {
-                            anchors {
-                                left: parent.right
-                                verticalCenter: parent.verticalCenter
-                                leftMargin: 10
-                            }
-                            text: qsTr(parent.value.toFixed(2))
-                        }
+                        visible: dialog.showCustomSigmoid
+                        valueText: value.toFixed(2)
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(0.75)")
-                        visible: Chiaki.settings.placeboSigmoidEnabled && (Chiaki.settings.placeboSigmoidPreset == 0)
+                        visible: dialog.showCustomSigmoid
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Sigmoid Slope:")
-                        visible: Chiaki.settings.placeboSigmoidEnabled && (Chiaki.settings.placeboSigmoidPreset == 0)
+                        visible: dialog.showCustomSigmoid
                     }
 
-                    C.Slider {
+                    ValueSlider {
                         Layout.preferredWidth: 250
                         from: 1.0
                         to: 20.0
                         stepSize: 0.1
                         value: Chiaki.settings.placeboSigmoidSlope
                         onMoved: Chiaki.settings.placeboSigmoidSlope = value
-                        visible: Chiaki.settings.placeboSigmoidEnabled && (Chiaki.settings.placeboSigmoidPreset == 0)
-
-                        Label {
-                            anchors {
-                                left: parent.right
-                                verticalCenter: parent.verticalCenter
-                                leftMargin: 10
-                            }
-                            text: qsTr(parent.value.toFixed(1))
-                        }
+                        visible: dialog.showCustomSigmoid
+                        valueText: value.toFixed(1)
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(6.5)")
-                        visible: Chiaki.settings.placeboSigmoidEnabled && (Chiaki.settings.placeboSigmoidPreset == 0)
+                        visible: dialog.showCustomSigmoid
                     }
                 }
             }
@@ -677,8 +583,7 @@ DialogView {
                     rowSpacing: 10
                     columnSpacing: 20
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Color Adjustment Enabled:")
                     }
 
@@ -688,13 +593,11 @@ DialogView {
                         onToggled: Chiaki.settings.placeboColorAdjustmentEnabled = checked
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(Checked)")
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Color Adjustment Preset:")
                         visible: Chiaki.settings.placeboColorAdjustmentEnabled
                     }
@@ -707,196 +610,135 @@ DialogView {
                         visible: Chiaki.settings.placeboColorAdjustmentEnabled
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(Custom)")
                         visible: Chiaki.settings.placeboColorAdjustmentEnabled
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Brightness:")
-                        visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
+                        visible: dialog.showCustomColorAdjustment
                     }
 
-                    C.Slider {
+                    ValueSlider {
                         Layout.preferredWidth: 250
                         from: -1.00
                         to: 1.00
                         stepSize: 0.01
                         value: Chiaki.settings.placeboColorAdjustmentBrightness
                         onMoved: Chiaki.settings.placeboColorAdjustmentBrightness = value
-                        visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
-
-                        Label {
-                            anchors {
-                                left: parent.right
-                                verticalCenter: parent.verticalCenter
-                                leftMargin: 10
-                            }
-                            text: qsTr(parent.value.toFixed(2))
-                        }
+                        visible: dialog.showCustomColorAdjustment
+                        valueText: value.toFixed(2)
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(0.00)")
-                        visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
+                        visible: dialog.showCustomColorAdjustment
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Contrast:")
-                        visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
+                        visible: dialog.showCustomColorAdjustment
                     }
 
-                    C.Slider {
+                    ValueSlider {
                         Layout.preferredWidth: 250
                         from: 0.0
                         to: 100.0
                         stepSize: 0.1
                         value: Chiaki.settings.placeboColorAdjustmentContrast
                         onMoved: Chiaki.settings.placeboColorAdjustmentContrast = value
-                        visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
-
-                        Label {
-                            anchors {
-                                left: parent.right
-                                verticalCenter: parent.verticalCenter
-                                leftMargin: 10
-                            }
-                            text: qsTr(parent.value.toFixed(1))
-                        }
+                        visible: dialog.showCustomColorAdjustment
+                        valueText: value.toFixed(1)
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(1.0)")
-                        visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
+                        visible: dialog.showCustomColorAdjustment
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Saturation:")
-                        visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
+                        visible: dialog.showCustomColorAdjustment
                     }
 
-                    C.Slider {
+                    ValueSlider {
                         Layout.preferredWidth: 250
                         from: 0.0
                         to: 100.0
                         stepSize: 0.1
                         value: Chiaki.settings.placeboColorAdjustmentSaturation
                         onMoved: Chiaki.settings.placeboColorAdjustmentSaturation = value
-                        visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
-
-                        Label {
-                            anchors {
-                                left: parent.right
-                                verticalCenter: parent.verticalCenter
-                                leftMargin: 10
-                            }
-                            text: qsTr(parent.value.toFixed(1))
-                        }
+                        visible: dialog.showCustomColorAdjustment
+                        valueText: value.toFixed(1)
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(1.0)")
-                        visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
+                        visible: dialog.showCustomColorAdjustment
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Hue:")
-                        visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
+                        visible: dialog.showCustomColorAdjustment
                     }
 
-                    C.Slider {
+                    ValueSlider {
                         Layout.preferredWidth: 250
                         from: 0.00
                         to: 6.28
                         stepSize: 0.01
                         value: Chiaki.settings.placeboColorAdjustmentHue
                         onMoved: Chiaki.settings.placeboColorAdjustmentHue = value
-                        visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
-
-                        Label {
-                            anchors {
-                                left: parent.right
-                                verticalCenter: parent.verticalCenter
-                                leftMargin: 10
-                            }
-                            text: qsTr(parent.value.toFixed(2))
-                        }
+                        visible: dialog.showCustomColorAdjustment
+                        valueText: value.toFixed(2)
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(0.00)")
-                        visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
+                        visible: dialog.showCustomColorAdjustment
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Gamma:")
-                        visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
+                        visible: dialog.showCustomColorAdjustment
                     }
 
-                    C.Slider {
+                    ValueSlider {
                         Layout.preferredWidth: 250
                         from: 0.0
                         to: 100.0
                         stepSize: 0.1
                         value: Chiaki.settings.placeboColorAdjustmentGamma
                         onMoved: Chiaki.settings.placeboColorAdjustmentGamma = value
-                        visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
-
-                        Label {
-                            anchors {
-                                left: parent.right
-                                verticalCenter: parent.verticalCenter
-                                leftMargin: 10
-                            }
-                            text: qsTr(parent.value.toFixed(1))
-                        }
+                        visible: dialog.showCustomColorAdjustment
+                        valueText: value.toFixed(1)
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(1.0)")
-                        visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
+                        visible: dialog.showCustomColorAdjustment
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Temperature:")
-                        visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
+                        visible: dialog.showCustomColorAdjustment
                     }
 
-                    C.Slider {
+                    ValueSlider {
                         Layout.preferredWidth: 250
                         from: -1.143
                         to: 5.286
                         stepSize: 0.001
                         value: Chiaki.settings.placeboColorAdjustmentTemperature
                         onMoved: Chiaki.settings.placeboColorAdjustmentTemperature = value
-                        visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
-
-                        Label {
-                            anchors {
-                                left: parent.right
-                                verticalCenter: parent.verticalCenter
-                                leftMargin: 10
-                            }
-                            text: qsTr(parent.value.toFixed(3))
-                        }
+                        visible: dialog.showCustomColorAdjustment
+                        valueText: value.toFixed(3)
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(0.000)")
-                        visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
+                        visible: dialog.showCustomColorAdjustment
                     }
                 }
             }
@@ -913,8 +755,7 @@ DialogView {
                     rowSpacing: 10
                     columnSpacing: 20
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("HDR Peak Detection Enabled:")
                     }
 
@@ -924,13 +765,11 @@ DialogView {
                         onToggled: Chiaki.settings.placeboPeakDetectionEnabled = checked
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(Checked)")
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Peak Detection Preset:")
                         visible: Chiaki.settings.placeboPeakDetectionEnabled
                     }
@@ -943,184 +782,132 @@ DialogView {
                         visible: Chiaki.settings.placeboPeakDetectionEnabled
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(High Quality)")
                         visible: Chiaki.settings.placeboPeakDetectionEnabled
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Peak Smoothing Period:")
-                        visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
+                        visible: dialog.showCustomPeakDetection
                     }
 
-                    C.Slider {
+                    ValueSlider {
                         Layout.preferredWidth: 250
                         from: 0.0
                         to: 1000.0
                         stepSize: 0.1
                         value: Chiaki.settings.placeboPeakDetectionPeakSmoothingPeriod
                         onMoved: Chiaki.settings.placeboPeakDetectionPeakSmoothingPeriod = value
-                        visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
-
-                        Label {
-                            anchors {
-                                left: parent.right
-                                verticalCenter: parent.verticalCenter
-                                leftMargin: 10
-                            }
-                            text: qsTr(parent.value.toFixed(1))
-                        }
+                        visible: dialog.showCustomPeakDetection
+                        valueText: value.toFixed(1)
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(20.0)")
-                        visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
+                        visible: dialog.showCustomPeakDetection
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Scene Threshold Low:")
-                        visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
+                        visible: dialog.showCustomPeakDetection
                     }
 
-                    C.Slider {
+                    ValueSlider {
                         Layout.preferredWidth: 250
                         from: 0.0
                         to: 100.0
                         stepSize: 0.1
                         value: Chiaki.settings.placeboPeakDetectionSceneThresholdLow
                         onMoved: Chiaki.settings.placeboPeakDetectionSceneThresholdLow = value
-                        visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
-
-                        Label {
-                            anchors {
-                                left: parent.right
-                                verticalCenter: parent.verticalCenter
-                                leftMargin: 10
-                            }
-                            text: qsTr(parent.value.toFixed(1))
-                        }
+                        visible: dialog.showCustomPeakDetection
+                        valueText: value.toFixed(1)
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(1.0)")
-                        visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
+                        visible: dialog.showCustomPeakDetection
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Scene Threshold High:")
-                        visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
+                        visible: dialog.showCustomPeakDetection
                     }
 
-                    C.Slider {
+                    ValueSlider {
                         Layout.preferredWidth: 250
                         from: 0.0
                         to: 100.0
                         stepSize: 0.1
                         value: Chiaki.settings.placeboPeakDetectionSceneThresholdHigh
                         onMoved: Chiaki.settings.placeboPeakDetectionSceneThresholdHigh = value
-                        visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
-
-                        Label {
-                            anchors {
-                                left: parent.right
-                                verticalCenter: parent.verticalCenter
-                                leftMargin: 10
-                            }
-                            text: qsTr(parent.value.toFixed(1))
-                        }
+                        visible: dialog.showCustomPeakDetection
+                        valueText: value.toFixed(1)
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(3.0)")
-                        visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
+                        visible: dialog.showCustomPeakDetection
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Peak Percentile:")
-                        visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
+                        visible: dialog.showCustomPeakDetection
                     }
 
-                    C.Slider {
+                    ValueSlider {
                         Layout.preferredWidth: 250
                         from: 0.0
                         to: 100.0
                         stepSize: 0.001
                         value: Chiaki.settings.placeboPeakDetectionPeakPercentile
                         onMoved: Chiaki.settings.placeboPeakDetectionPeakPercentile = value
-                        visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
-
-                        Label {
-                            anchors {
-                                left: parent.right
-                                verticalCenter: parent.verticalCenter
-                                leftMargin: 10
-                            }
-                            text: qsTr(parent.value.toFixed(3))
-                        }
+                        visible: dialog.showCustomPeakDetection
+                        valueText: value.toFixed(3)
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(99.995)")
-                        visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
+                        visible: dialog.showCustomPeakDetection
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Black Cutoff:")
-                        visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
+                        visible: dialog.showCustomPeakDetection
                     }
 
-                    C.Slider {
+                    ValueSlider {
                         Layout.preferredWidth: 250
                         from: 0.0
                         to: 100.0
                         stepSize: 0.1
                         value: Chiaki.settings.placeboPeakDetectionBlackCutoff
                         onMoved: Chiaki.settings.placeboPeakDetectionBlackCutoff = value
-                        visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
-
-                        Label {
-                            anchors {
-                                left: parent.right
-                                verticalCenter: parent.verticalCenter
-                                leftMargin: 10
-                            }
-                            text: qsTr(parent.value.toFixed(1))
-                        }
+                        visible: dialog.showCustomPeakDetection
+                        valueText: value.toFixed(1)
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(1.0)")
-                        visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
+                        visible: dialog.showCustomPeakDetection
                     }
 
                     Label {
                     Layout.alignment: Qt.AlignRight
                     text: qsTr("Allow Delayed Peak:")
-                    visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
+                    visible: dialog.showCustomPeakDetection
                     }   
 
                     C.CheckBox {
                         text: qsTr("Enable 1-Frame Delayed Peak")
                         checked: Chiaki.settings.placeboPeakDetectionAllowDelayedPeak
                         onToggled: Chiaki.settings.placeboPeakDetectionAllowDelayedPeak = checked
-                        visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
+                        visible: dialog.showCustomPeakDetection
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(Unchecked)")
-                        visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
+                        visible: dialog.showCustomPeakDetection
                     }
                 }
             }
@@ -1137,8 +924,7 @@ DialogView {
                     rowSpacing: 10
                     columnSpacing: 20
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Color Mapping Enabled:")
                     }
 
@@ -1148,13 +934,11 @@ DialogView {
                         onToggled: Chiaki.settings.placeboColorMappingEnabled = checked
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(Checked)")
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Color Mapping Preset:")
                         visible: Chiaki.settings.placeboColorMappingEnabled
                     }
@@ -1167,14 +951,12 @@ DialogView {
                         visible: Chiaki.settings.placeboColorMappingEnabled
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    DefaultHint {
                         text: qsTr("(High Quality)")
                         visible: Chiaki.settings.placeboColorMappingEnabled
                     }
 
-                    Label {
-                        Layout.alignment: Qt.AlignRight
+                    SettingLabel {
                         text: qsTr("Color Mapping Settings:")
                         visible: Chiaki.settings.placeboColorMappingEnabled && Chiaki.settings.placeboColorMappingPreset == 0
                     }

@@ -1,136 +1,56 @@
 import QtQuick
-import QtQuick.Layouts
 import QtQuick.Controls
 import QtQuick.Controls.Material
-import "controls" as C
 
 import org.streetpea.chiaking
 
-Dialog {
+MessageDialogBase {
     id: dialog
-    property alias text: label.text
     property var remotePlay
     property var callback
-    property bool newDialogOpen: false
-    property Item restoreFocusItem
-    parent: Overlay.overlay
-    x: Math.round((root.width - width) / 2)
-    y: Math.round((root.height - height) / 2)
-    modal: true
-    Material.roundedScale: Material.MediumScale
-    onOpened: label.forceActiveFocus(Qt.TabFocusReason)
+    yesKeyCloses: true
+
     onAccepted: {
-        newDialogOpen = true;
+        chained = true;
         restoreFocus();
-        callback();
+        if (callback)
+            callback();
     }
     onRejected: {
-        if(dialog.remotePlay)
+        if (dialog.remotePlay)
             Chiaki.settings.remotePlayAsk = false;
         else
             Chiaki.settings.addSteamShortcutAsk = false;
     }
     onClosed: {
-        if(newDialogOpen)
+        if (chained) {
+            chained = false;
             return;
+        }
         restoreFocus();
-        if(!remotePlay && Chiaki.settings.remotePlayAsk)
-        {
-            if(!Chiaki.settings.psnRefreshToken || !Chiaki.settings.psnAuthToken || !Chiaki.settings.psnAuthTokenExpiry || !Chiaki.settings.psnAccountId)
-                root.showRemindDialog(qsTr("Remote Play via PSN"), qsTr("Would you like to connect to PSN?\nThis enables:\n- Automatic registration\n- Playing outside of your home network without port forwarding?") + "\n\n" + qsTr("(Note: If you select no now and want to do this later, go to the Config section of the settings.)"), true, () => root.showPSNTokenDialog(false));
-            else
-                Chiaki.settings.remotePlayAsk = false;
+        // Steam 快捷方式提醒关闭后，串联询问是否连接 PSN
+        if (!remotePlay)
+            root.askRemotePlayIfNeeded();
+    }
+
+    buttons: [
+        HintButton {
+            text: qsTr("Yes")
+            Material.background: Material.accent
+            hintSource: root.controllerButton("cross")
+            onClicked: dialog.accept()
+        },
+        HintButton {
+            text: qsTr("No")
+            Material.background: Material.accent
+            hintSource: root.controllerButton("moon")
+            onClicked: dialog.reject()
+        },
+        HintButton {
+            text: qsTr("Remind Me Later")
+            Material.background: Material.accent
+            hintSource: root.controllerButton("pyramid")
+            onClicked: dialog.close()
         }
-    }
-
-    function restoreFocus() {
-        if (restoreFocusItem)
-            restoreFocusItem.forceActiveFocus(Qt.TabFocusReason);
-        label.focus = false;
-    }
-
-    Component.onCompleted: {
-        header.horizontalAlignment = Text.AlignHCenter;
-        // Qt 6.6: Workaround dialog background becoming immediately transparent during close animation
-        header.background = null;
-    }
-
-    ColumnLayout {
-        spacing: 20
-
-        Label {
-            id: label
-            Keys.onEscapePressed: dialog.reject()
-            Keys.onReturnPressed: dialog.accept()
-            Keys.onYesPressed: dialog.close()
-        }
-
-        RowLayout {
-            Layout.alignment: Qt.AlignCenter
-            spacing: 20
-
-            Button {
-                text: qsTr("Yes")
-                Material.background: Material.accent
-                flat: true
-                leftPadding: 50
-                onClicked: dialog.accept()
-                Material.roundedScale: Material.SmallScale
-
-                Image {
-                    anchors {
-                        left: parent.left
-                        verticalCenter: parent.verticalCenter
-                        leftMargin: 12
-                    }
-                    width: 28
-                    height: 28
-                    sourceSize: Qt.size(width, height)
-                    source: root.controllerButton("cross")
-                }
-            }
-
-            Button {
-                Material.background: Material.accent
-                text: qsTr("No")
-                flat: true
-                leftPadding: 50
-                onClicked: dialog.reject()
-                Material.roundedScale: Material.SmallScale
-
-                Image {
-                    anchors {
-                        left: parent.left
-                        verticalCenter: parent.verticalCenter
-                        leftMargin: 12
-                    }
-                    width: 28
-                    height: 28
-                    sourceSize: Qt.size(width, height)
-                    source: root.controllerButton("moon")
-                }
-            }
-
-            Button {
-                Material.background: Material.accent
-                text: qsTr("Remind Me Later")
-                flat: true
-                leftPadding: 50
-                onClicked: dialog.close()
-                Material.roundedScale: Material.SmallScale
-
-                Image {
-                    anchors {
-                        left: parent.left
-                        verticalCenter: parent.verticalCenter
-                        leftMargin: 12
-                    }
-                    width: 28
-                    height: 28
-                    sourceSize: Qt.size(width, height)
-                    source: root.controllerButton("pyramid")
-                }
-            }
-        }
-    }
+    ]
 }

@@ -27,7 +27,19 @@ jobs:
       - name: Install Qt linguist tools and OpenCC
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qt6-l10n-tools opencc
+          sudo apt-get install -y --no-install-recommends qt6-l10n-tools qt6-declarative-dev-tools opencc
+
+      - name: Check QML syntax
+        run: |
+          # QML 在运行时才解析，C++ 编译发现不了语法错误；qmlformat 解析失败会返回非零
+          status=0
+          for f in $(find gui/src/qml -name '*.qml'); do
+            if ! /usr/lib/qt6/bin/qmlformat "$f" > /dev/null; then
+              echo "::error file=$f::QML parse error"
+              status=1
+            fi
+          done
+          exit $status
 
       - name: Generate Traditional Chinese from Simplified Chinese
         run: |

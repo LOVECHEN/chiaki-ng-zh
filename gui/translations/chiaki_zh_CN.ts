@@ -23,6 +23,14 @@
             <source>Timed out waiting for console. Exiting...</source>
             <translation>等待主机超时，正在退出...</translation>
         </message>
+        <message>
+            <source>Circle</source>
+            <translation>圆圈键</translation>
+        </message>
+        <message>
+            <source>escape or right-click</source>
+            <translation>Esc 键或鼠标右键</translation>
+        </message>
     </context>
     <context>
         <name>ConfirmDialog</name>
@@ -370,6 +378,24 @@ Reason: %1</source>
             <source>Would you like to use automatic registration (must be main PS4 console registered to your PSN)?</source>
             <translation>是否使用自动注册（必须是在你的 PSN 账户下注册的主 PS4 主机）？</translation>
         </message>
+        <message>
+            <source>(Note: If you select no now and want to do this later, go to the Config section of the settings.)</source>
+            <translation>（提示：如果现在选择“否”，之后仍可在设置的“配置”部分进行设置。）</translation>
+        </message>
+        <message>
+            <source>Remote Play via PSN</source>
+            <translation>通过 PSN 远程游玩</translation>
+        </message>
+        <message>
+            <source>Would you like to connect to PSN?
+This enables:
+- Automatic registration
+- Playing outside of your home network without port forwarding?</source>
+            <translation>是否连接到 PSN？
+这将启用：
+- 自动注册
+- 无需端口转发即可在家庭网络之外游玩</translation>
+        </message>
     </context>
     <context>
         <name>MainView</name>
@@ -389,27 +415,6 @@ or update an existing non-Steam game with the official artwork and controller la
             <location line="+0" />
             <source>(Note: If you select no now and want to do this later, click the button or press R3 from the main menu.)</source>
             <translation>（提示：如果现在选择“否”，之后仍可点击该按钮或在主菜单按 R3 进行设置。）</translation>
-        </message>
-        <message>
-            <location line="+4" />
-            <source>Remote Play via PSN</source>
-            <translation>通过 PSN 远程游玩</translation>
-        </message>
-        <message>
-            <location line="+0" />
-            <source>Would you like to connect to PSN?
-This enables:
-- Automatic registration
-- Playing outside of your home network without port forwarding?</source>
-            <translation>是否连接到 PSN？
-这将启用：
-- 自动注册
-- 无需端口转发即可在家庭网络之外游玩</translation>
-        </message>
-        <message>
-            <location line="+0" />
-            <source>(Note: If you select no now and want to do this later, go to the Config section of the settings.)</source>
-            <translation>（提示：如果现在选择“否”，之后仍可在设置的“配置”部分进行设置。）</translation>
         </message>
         <message>
             <location line="+26" />
@@ -538,6 +543,10 @@ This enables:
             <source>Add Manual Host</source>
             <translation>手动添加主机</translation>
         </message>
+        <message>
+            <source>hidden</source>
+            <translation>已隐藏</translation>
+        </message>
     </context>
     <context>
         <name>ManualHostDialog</name>
@@ -571,6 +580,10 @@ This enables:
             <source>Register on first Connection</source>
             <translation>首次连接时注册</translation>
         </message>
+        <message>
+            <source>hidden</source>
+            <translation>已隐藏</translation>
+        </message>
     </context>
     <context>
         <name>PSNLoginDialog</name>
@@ -583,26 +596,6 @@ This enables:
             <location line="+2" />
             <source>Get Account ID</source>
             <translation>获取账户 ID</translation>
-        </message>
-        <message>
-            <location line="+282" />
-            <source>Open Web Browser with copied URL</source>
-            <translation>用已复制的链接打开浏览器</translation>
-        </message>
-        <message>
-            <location line="+14" />
-            <source>Click to Re-Copy URL</source>
-            <translation>点击重新复制链接</translation>
-        </message>
-        <message>
-            <location line="+12" />
-            <source>Redirect URL from Web Browser</source>
-            <translation>浏览器跳转后的链接</translation>
-        </message>
-        <message>
-            <location line="+23" />
-            <source>Click to Paste URL</source>
-            <translation>点击粘贴链接</translation>
         </message>
         <message>
             <location line="+34" />
@@ -623,26 +616,6 @@ This enables:
             <location line="+15" />
             <source>Error: %1!</source>
             <translation>错误：%1！</translation>
-        </message>
-        <message>
-            <source>reload + clear cookies</source>
-            <translation>重新加载并清除 Cookie</translation>
-        </message>
-        <message>
-            <source>Use external browser</source>
-            <translation>使用外部浏览器</translation>
-        </message>
-        <message>
-            <source>Retrieving PSN account ID failed with error: </source>
-            <translation>获取 PSN 账户 ID 失败，错误：</translation>
-        </message>
-        <message>
-            <source>Retry process</source>
-            <translation>重试流程</translation>
-        </message>
-        <message>
-            <source>Retry</source>
-            <translation>重试</translation>
         </message>
         <message>
             <source>Retrieving PSN account ID failed with error</source>
@@ -667,49 +640,9 @@ This enables:
             <translation>设置</translation>
         </message>
         <message>
-            <location line="+285" />
-            <source>Open Web Browser with copied URL</source>
-            <translation>用已复制的链接打开浏览器</translation>
-        </message>
-        <message>
-            <location line="+14" />
-            <source>Click to Re-Copy URL</source>
-            <translation>点击重新复制链接</translation>
-        </message>
-        <message>
-            <location line="+12" />
-            <source>Redirect URL from Web Browser</source>
-            <translation>浏览器跳转后的链接</translation>
-        </message>
-        <message>
-            <location line="+23" />
-            <source>Click to Paste URL</source>
-            <translation>点击粘贴链接</translation>
-        </message>
-        <message>
             <location line="+26" />
             <source>Create PSN Automatic Remote Connection Token</source>
             <translation>创建 PSN 自动远程连接令牌</translation>
-        </message>
-        <message>
-            <source>reload + clear cookies</source>
-            <translation>重新加载并清除 Cookie</translation>
-        </message>
-        <message>
-            <source>Use external browser</source>
-            <translation>使用外部浏览器</translation>
-        </message>
-        <message>
-            <source>Retrieving PSN account ID failed with error: </source>
-            <translation>获取 PSN 账户 ID 失败，错误：</translation>
-        </message>
-        <message>
-            <source>Retry process</source>
-            <translation>重试流程</translation>
-        </message>
-        <message>
-            <source>Retry</source>
-            <translation>重试</translation>
         </message>
     </context>
     <context>
@@ -1798,6 +1731,25 @@ This enables:
         </message>
     </context>
     <context>
+        <name>PsnExternalUrlForm</name>
+        <message>
+            <source>Click to Paste URL</source>
+            <translation>点击粘贴链接</translation>
+        </message>
+        <message>
+            <source>Click to Re-Copy URL</source>
+            <translation>点击重新复制链接</translation>
+        </message>
+        <message>
+            <source>Open Web Browser with copied URL</source>
+            <translation>用已复制的链接打开浏览器</translation>
+        </message>
+        <message>
+            <source>Redirect URL from Web Browser</source>
+            <translation>浏览器跳转后的链接</translation>
+        </message>
+    </context>
+    <context>
         <name>PsnView</name>
         <message>
             <location filename="../src/qml/PsnView.qml" line="+23" />
@@ -1868,6 +1820,37 @@ This enables:
             <location line="+4" />
             <source>Establishing Internet Connection to PSN...</source>
             <translation>正在建立到 PSN 的互联网连接…</translation>
+        </message>
+        <message>
+            <source>Circle</source>
+            <translation>圆圈键</translation>
+        </message>
+        <message>
+            <source>escape or right-click</source>
+            <translation>Esc 键或鼠标右键</translation>
+        </message>
+    </context>
+    <context>
+        <name>PsnWebAuthView</name>
+        <message>
+            <source>Retrieving PSN account ID failed with error: </source>
+            <translation>获取 PSN 账户 ID 失败，错误：</translation>
+        </message>
+        <message>
+            <source>Retry</source>
+            <translation>重试</translation>
+        </message>
+        <message>
+            <source>Retry process</source>
+            <translation>重试流程</translation>
+        </message>
+        <message>
+            <source>Use external browser</source>
+            <translation>使用外部浏览器</translation>
+        </message>
+        <message>
+            <source>reload + clear cookies</source>
+            <translation>重新加载并清除 Cookie</translation>
         </message>
     </context>
     <context>
@@ -2138,28 +2121,7 @@ Reason: %1</source>
     <context>
         <name>RemindDialog</name>
         <message>
-            <location filename="../src/qml/RemindDialog.qml" line="+40" />
-            <source>Remote Play via PSN</source>
-            <translation>通过 PSN 远程游玩</translation>
-        </message>
-        <message>
-            <location line="+0" />
-            <source>Would you like to connect to PSN?
-This enables:
-- Automatic registration
-- Playing outside of your home network without port forwarding?</source>
-            <translation>是否连接到 PSN？
-连接后可以：
-- 自动注册主机
-- 无需端口转发即可在家庭网络之外游玩</translation>
-        </message>
-        <message>
-            <location line="+0" />
-            <source>(Note: If you select no now and want to do this later, go to the Config section of the settings.)</source>
-            <translation>（注：如果现在选择“否”，之后想要开启，可前往设置中的“配置”页面。）</translation>
-        </message>
-        <message>
-            <location line="+33" />
+            <location filename="../src/qml/RemindDialog.qml" line="+33" />
             <source>Yes</source>
             <translation>是</translation>
         </message>
@@ -2172,6 +2134,25 @@ This enables:
             <location line="+21" />
             <source>Remind Me Later</source>
             <translation>稍后提醒</translation>
+        </message>
+    </context>
+    <context>
+        <name>SessionStopForm</name>
+        <message>
+            <source>Disconnect Session</source>
+            <translation>断开会话</translation>
+        </message>
+        <message>
+            <source>Do you want the Console to go into sleep mode?</source>
+            <translation>是否让主机进入待机模式？</translation>
+        </message>
+        <message>
+            <source>No</source>
+            <translation>否</translation>
+        </message>
+        <message>
+            <source>Sleep</source>
+            <translation>待机</translation>
         </message>
     </context>
     <context>
@@ -3540,6 +3521,10 @@ Please use Steam to map controller or disable Steam Input for the controller bef
             <source>Reset Controller Mapping</source>
             <translation>重置手柄按键映射</translation>
         </message>
+        <message>
+            <source>hidden</source>
+            <translation>已隐藏</translation>
+        </message>
     </context>
     <context>
         <name>StatsOverlayWidget</name>
@@ -3592,27 +3577,6 @@ Please use Steam to map controller or disable Steam Input for the controller bef
             <translation>创建</translation>
         </message>
         <message>
-            <location line="+7" />
-            <source>Remote Play via PSN</source>
-            <translation>通过 PSN 远程游玩</translation>
-        </message>
-        <message>
-            <location line="+0" />
-            <source>Would you like to connect to PSN?
-This enables:
-- Automatic registration
-- Playing outside of your home network without port forwarding?</source>
-            <translation>是否连接 PSN？
-这将启用：
-- 自动注册
-- 无需端口转发即可在家庭网络外游玩？</translation>
-        </message>
-        <message>
-            <location line="+0" />
-            <source>(Note: If you select no now and want to do this later, go to the Config section of the settings.)</source>
-            <translation>(注：如果现在选择否，之后想要启用，请前往设置中的“配置”部分。)</translation>
-        </message>
-        <message>
             <location line="+40" />
             <source>Steam Game Name</source>
             <translation>Steam 游戏名称</translation>
@@ -3631,11 +3595,6 @@ This enables:
             <location line="+6" />
             <source>Launch Options [Optional]</source>
             <translation>启动选项 [可选]</translation>
-        </message>
-        <message>
-            <location line="+5" />
-            <source>--profile=</source>
-            <translation>--profile=</translation>
         </message>
         <message>
             <location line="+6" />
@@ -3665,92 +3624,78 @@ Steam must be restarted!</source>
         </message>
     </context>
     <context>
-        <name>StreamMenuWindow</name>
+        <name>StreamMenuContent</name>
         <message>
-            <location filename="../src/qml/StreamMenuWindow.qml" line="+140" />
-            <source>% Volume</source>
-            <translation>% 音量</translation>
-        </message>
-        <message>
-            <location line="+12" />
-            <source>Mic</source>
-            <translation>麦克风</translation>
-        </message>
-        <message>
-            <location line="+14" />
-            <source>Zoom</source>
-            <translation>缩放</translation>
-        </message>
-        <message>
-            <location line="+33" />
-            <source>No Black Bars</source>
-            <translation>无黑边</translation>
-        </message>
-        <message>
-            <location line="+2" />
-            <location line="+1" />
             <source> x</source>
             <translation> x</translation>
         </message>
         <message>
-            <location line="+13" />
-            <source>Stretch</source>
-            <translation>拉伸</translation>
+            <source>% Volume</source>
+            <translation>% 音量</translation>
         </message>
         <message>
-            <location line="+13" />
-            <source>Default</source>
-            <translation>默认</translation>
-        </message>
-        <message>
-            <location line="+21" />
-            <source>High Quality</source>
-            <translation>高质量</translation>
-        </message>
-        <message>
-            <location line="+16" />
-            <source>HQ + Spatial</source>
-            <translation>高质量 + 空间</translation>
-        </message>
-        <message>
-            <location line="+16" />
-            <source>HQ + Adv Spatial</source>
-            <translation>高质量 + 高级空间</translation>
-        </message>
-        <message>
-            <location line="+21" />
-            <source>Custom</source>
-            <translation>自定义</translation>
-        </message>
-        <message>
-            <location line="+17" />
-            <source>Display</source>
-            <translation>显示</translation>
-        </message>
-        <message>
-            <location line="+13" />
-            <source>Placebo</source>
-            <translation>Placebo</translation>
-        </message>
-        <message>
-            <location line="+46" />
             <source>Connected to &lt;b&gt;%1&lt;/b&gt;</source>
             <translation>已连接到 &lt;b&gt;%1&lt;/b&gt;</translation>
         </message>
         <message>
-            <location line="+1" />
             <source>Connecting to &lt;b&gt;%1&lt;/b&gt;</source>
             <translation>正在连接到 &lt;b&gt;%1&lt;/b&gt;</translation>
         </message>
         <message>
-            <location line="+11" />
-            <source>packet loss</source>
-            <translation>丢包</translation>
+            <source>Custom</source>
+            <translation>自定义</translation>
         </message>
         <message>
-            <location line="+22" />
+            <source>Default</source>
+            <translation>默认</translation>
+        </message>
+        <message>
+            <source>Display</source>
+            <translation>显示</translation>
+        </message>
+        <message>
+            <source>HQ + Adv Spatial</source>
+            <translation>高质量 + 高级空间</translation>
+        </message>
+        <message>
+            <source>HQ + Spatial</source>
+            <translation>高质量 + 空间</translation>
+        </message>
+        <message>
+            <source>High Quality</source>
+            <translation>高质量</translation>
+        </message>
+        <message>
+            <source>Mic</source>
+            <translation>麦克风</translation>
+        </message>
+        <message>
+            <source>No Black Bars</source>
+            <translation>无黑边</translation>
+        </message>
+        <message>
+            <source>Placebo</source>
+            <translation>Placebo</translation>
+        </message>
+        <message>
+            <source>Stretch</source>
+            <translation>拉伸</translation>
+        </message>
+        <message>
+            <source>Zoom</source>
+            <translation>缩放</translation>
+        </message>
+        <message>
             <source>dropped frames</source>
             <translation>丢弃帧</translation>
+        </message>
+        <message>
+            <source>hidden</source>
+            <translation>已隐藏</translation>
+        </message>
+        <message>
+            <source>packet loss</source>
+            <translation>丢包</translation>
         </message>
     </context>
     <context>
@@ -3823,138 +3768,6 @@ To re-enable change Audio/Video to Audio and Video Enabled in the General tab of
             <location line="+7" />
             <source>Go to Home Screen</source>
             <translation>返回主屏幕</translation>
-        </message>
-        <message>
-            <location line="+66" />
-            <source>queue depth avg</source>
-            <translation>平均队列深度</translation>
-        </message>
-        <message>
-            <location line="+22" />
-            <source>pending frame age</source>
-            <translation>待处理帧时长</translation>
-        </message>
-        <message>
-            <location line="+13" />
-            <source>%1 ms</source>
-            <translation>%1 ms</translation>
-        </message>
-        <message>
-            <location line="+10" />
-            <location line="+417" />
-            <source>packet loss</source>
-            <translation>丢包</translation>
-        </message>
-        <message>
-            <location line="-395" />
-            <location line="+417" />
-            <source>dropped frames</source>
-            <translation>丢弃帧</translation>
-        </message>
-        <message>
-            <location line="-394" />
-            <source>lost frames</source>
-            <translation>丢失帧</translation>
-        </message>
-        <message>
-            <location line="+98" />
-            <source>% Volume</source>
-            <translation>% 音量</translation>
-        </message>
-        <message>
-            <location line="+13" />
-            <source>Mic</source>
-            <translation>麦克风</translation>
-        </message>
-        <message>
-            <location line="+14" />
-            <source>Zoom</source>
-            <translation>缩放</translation>
-        </message>
-        <message>
-            <location line="+37" />
-            <source>No Black Bars</source>
-            <translation>无黑边</translation>
-        </message>
-        <message>
-            <location line="+2" />
-            <location line="+2" />
-            <source> x</source>
-            <translation> x</translation>
-        </message>
-        <message>
-            <location line="+14" />
-            <source>Stretch</source>
-            <translation>拉伸</translation>
-        </message>
-        <message>
-            <location line="+18" />
-            <source>Default</source>
-            <translation>默认</translation>
-        </message>
-        <message>
-            <location line="+21" />
-            <source>High Quality</source>
-            <translation>高质量</translation>
-        </message>
-        <message>
-            <location line="+16" />
-            <source>HQ + Spatial</source>
-            <translation>高质量 + 空间</translation>
-        </message>
-        <message>
-            <location line="+16" />
-            <source>HQ + Adv Spatial</source>
-            <translation>高质量 + 高级空间</translation>
-        </message>
-        <message>
-            <location line="+21" />
-            <source>Custom</source>
-            <translation>自定义</translation>
-        </message>
-        <message>
-            <location line="+17" />
-            <source>Display</source>
-            <translation>显示</translation>
-        </message>
-        <message>
-            <location line="+21" />
-            <source>Placebo</source>
-            <translation>Placebo</translation>
-        </message>
-        <message>
-            <location line="+50" />
-            <source>Connected to &lt;b&gt;%1&lt;/b&gt;</source>
-            <translation>已连接到 &lt;b&gt;%1&lt;/b&gt;</translation>
-        </message>
-        <message>
-            <location line="+1" />
-            <source>Connecting to &lt;b&gt;%1&lt;/b&gt;</source>
-            <translation>正在连接到 &lt;b&gt;%1&lt;/b&gt;</translation>
-        </message>
-        <message>
-            <location line="+146" />
-            <location line="+99" />
-            <source>Disconnect Session</source>
-            <translation>断开会话</translation>
-        </message>
-        <message>
-            <location line="-91" />
-            <location line="+99" />
-            <source>Do you want the Console to go into sleep mode?</source>
-            <translation>是否让主机进入待机模式？</translation>
-        </message>
-        <message>
-            <location line="-85" />
-            <location line="+99" />
-            <source>Sleep</source>
-            <translation>待机</translation>
-        </message>
-        <message>
-            <location line="-80" />
-            <location line="+98" />
-            <source>No</source>
-            <translation>否</translation>
         </message>
         <message>
             <location line="+21" />

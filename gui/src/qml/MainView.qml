@@ -15,13 +15,8 @@ Pane {
             root.initialAsk = true;
             if(Chiaki.settings.addSteamShortcutAsk && (typeof Chiaki.createSteamShortcut === "function"))
                 root.showRemindDialog(qsTr("Official Steam artwork + controller layout"), qsTr("Would you like to either create a new non-Steam game for chiaki-ng\nor update an existing non-Steam game with the official artwork and controller layout?") + "\n\n" + qsTr("(Note: If you select no now and want to do this later, click the button or press R3 from the main menu.)"), false, () => root.showSteamShortcutDialog(true));
-            else if(Chiaki.settings.remotePlayAsk)
-            {
-                if(!Chiaki.settings.psnRefreshToken || !Chiaki.settings.psnAuthToken || !Chiaki.settings.psnAuthTokenExpiry || !Chiaki.settings.psnAccountId)
-                    root.showRemindDialog(qsTr("Remote Play via PSN"), qsTr("Would you like to connect to PSN?\nThis enables:\n- Automatic registration\n- Playing outside of your home network without port forwarding?") + "\n\n" + qsTr("(Note: If you select no now and want to do this later, go to the Config section of the settings.)"), true, () => root.showPSNTokenDialog(false));
-                else
-                    Chiaki.settings.remotePlayAsk = false;
-            }
+            else
+                root.askRemotePlayIfNeeded();
         }
     }
     Keys.onUpPressed: {
@@ -97,26 +92,15 @@ Pane {
 
             Item { Layout.fillWidth: true }
 
-            Button {
+            HintButton {
                 Layout.fillHeight: true
                 Layout.preferredWidth: 350
-                flat: true
                 text: qsTr("Create Steam Shortcut")
                 focusPolicy: Qt.NoFocus
                 onClicked: root.showSteamShortcutDialog(false)
-                Material.roundedScale: Material.SmallScale
                 visible: typeof Chiaki.createSteamShortcut === "function"
-                Image {
-                    anchors {
-                        right: parent.right
-                        verticalCenter: parent.verticalCenter
-                        leftMargin: 12
-                    }
-                    width: 28
-                    height: 28
-                    sourceSize: Qt.size(width, height)
-                    source: "qrc:/icons/l3.svg"
-                }
+                hintSource: "qrc:/icons/l3.svg"
+                hintOnRight: true
             }
 
             Button {
@@ -131,34 +115,21 @@ Pane {
                 visible: Chiaki.settings.psnAuthToken
             }
 
-            Button {
+            // 无 PSN token 时占位，保持工具栏布局宽度
+            Item {
                 Layout.fillHeight: true
                 Layout.preferredWidth: 400
-                flat: true
-                focusPolicy: Qt.NoFocus
-                Material.roundedScale: Material.SmallScale
                 visible: !Chiaki.settings.psnAuthToken
             }
 
-            Button {
+            HintButton {
                 Layout.fillHeight: true
                 Layout.preferredWidth: 300
-                flat: true
                 text: qsTr("Add Manual Host")
                 focusPolicy: Qt.NoFocus
                 onClicked: root.showManualHostDialog()
-                Material.roundedScale: Material.SmallScale
-                Image {
-                    anchors {
-                        left: parent.left
-                        verticalCenter: parent.verticalCenter
-                        leftMargin: 12
-                    }
-                    width: 28
-                    height: 28
-                    sourceSize: Qt.size(width, height)
-                    source: "qrc:/icons/r3.svg"
-                }
+                hintSource: "qrc:/icons/r3.svg"
+                leftPadding: undefined
             }
 
             Button {
@@ -263,9 +234,9 @@ Pane {
                         if (modelData.name)
                             t += modelData.name + "\n";
                         if (modelData.address)
-                            t += qsTr("Address: %1").arg(Chiaki.settings.streamerMode ? "hidden" : modelData.address);
+                            t += qsTr("Address: %1").arg(Chiaki.settings.streamerMode ? qsTr("hidden") : modelData.address);
                         if (modelData.mac)
-                            t += "\n" + qsTr("ID: %1 (%2)").arg(Chiaki.settings.streamerMode ? "hidden" : modelData.mac).arg(modelData.registered ? qsTr("registered") : qsTr("unregistered"));
+                            t += "\n" + qsTr("ID: %1 (%2)").arg(Chiaki.settings.streamerMode ? qsTr("hidden") : modelData.mac).arg(modelData.registered ? qsTr("registered") : qsTr("unregistered"));
                         if (modelData.duid)
                         {
                             if(modelData.discovered)
@@ -313,79 +284,37 @@ Pane {
                     Layout.fillHeight: true
                     spacing: 0
 
-                    Button {
+                    HintButton {
                         Layout.alignment: Qt.AlignCenter
                         text: modelData.manual ? qsTr("Delete") : qsTr("Hide")
-                        flat: true
                         padding: 20
-                        leftPadding: delegate.highlighted ? 50 : undefined
-                        focusPolicy: Qt.NoFocus
                         visible: modelData.manual || (modelData.discovered && !modelData.registered)
+                        focusPolicy: Qt.NoFocus
                         onClicked: delegate.deleteHost()
-                        Material.roundedScale: Material.SmallScale
-
-                        Image {
-                            anchors {
-                                left: parent.left
-                                verticalCenter: parent.verticalCenter
-                                leftMargin: 12
-                            }
-                            width: 28
-                            height: 28
-                            sourceSize: Qt.size(width, height)
-                            source: root.controllerButton("box")
-                            visible: delegate.highlighted
-                        }
+                        hintSource: root.controllerButton("box")
+                        hintVisible: delegate.highlighted
                     }
 
-                    Button {
+                    HintButton {
                         Layout.alignment: Qt.AlignCenter
                         text: qsTr("Wake Up")
-                        flat: true
                         padding: 20
-                        leftPadding: delegate.highlighted ? 50 : undefined
                         visible: modelData.registered && !modelData.duid && !modelData.discovered
                         focusPolicy: Qt.NoFocus
                         onClicked: delegate.wakeUpHost()
-                        Material.roundedScale: Material.SmallScale
-
-                        Image {
-                            anchors {
-                                left: parent.left
-                                verticalCenter: parent.verticalCenter
-                                leftMargin: 12
-                            }
-                            width: 28
-                            height: 28
-                            sourceSize: Qt.size(width, height)
-                            source: root.controllerButton("pyramid")
-                            visible: delegate.highlighted
-                        }
+                        hintSource: root.controllerButton("pyramid")
+                        hintVisible: delegate.highlighted
                     }
 
-                    Button {
+                    HintButton {
                         Layout.alignment: Qt.AlignCenter
                         text: qsTr("Update Console Pin")
-                        flat: true
                         padding: 20
-                        leftPadding: delegate.highlighted ? 50 : undefined
                         visible: modelData.registered
                         focusPolicy: Qt.NoFocus
                         onClicked: delegate.setConsolePin()
-                        Material.roundedScale: Material.SmallScale
-
-                        Image {
-                            anchors {
-                                left: parent.left
-                                verticalCenter: parent.verticalCenter
-                                leftMargin: 12
-                            }
-                            width: 28
-                            height: 28
-                            sourceSize: Qt.size(width, height)
-                            source: "qrc:/icons/l1.svg"
-                            visible: delegate.highlighted
-                        }
+                        hintSource: "qrc:/icons/l1.svg"
+                        hintVisible: delegate.highlighted
                     }
                 } 
             } 

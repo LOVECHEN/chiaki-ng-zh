@@ -5,7 +5,7 @@ import QtQuick.Controls.Material
 
 import org.streetpea.chiaking
 
-import "controls" as C
+import "FocusNav.js" as Nav
 
 DialogView {
     id: dialog
@@ -50,18 +50,7 @@ DialogView {
                 switch (event.key) {
                 case Qt.Key_Down:
                     if (!lastInFocusChain) {
-                        let item = nextItemInFocusChain();
-                        if (item)
-                            item.forceActiveFocus(Qt.TabFocusReason);
-                        for(var i = 0; i < 5; i++)
-                        {
-                            let item2 = item.nextItemInFocusChain();
-                            if (item)
-                            {
-                                item.forceActiveFocus(Qt.TabFocusReason);
-                                item = item2;
-                            }
-                        }
+                        let item = Nav.focusStep(nextItemInFocusChain(true), 4, true);
                         event.accepted = true;
                     }
                     break;
@@ -135,36 +124,13 @@ DialogView {
                                 case Qt.Key_Up:
                                     if (!firstInFocusChain && index > 1)
                                     {
-                                        let item = nextItemInFocusChain(false);
-                                        if (item)
-                                            item.forceActiveFocus(Qt.TabFocusReason);
-                                        let count = index == 2 ? 5 : 6;
-                                        for(var i = 0; i < count; i++)
-                                        {
-                                            let item2 = item.nextItemInFocusChain(false);
-                                            if (item)
-                                            {
-                                                item.forceActiveFocus(Qt.TabFocusReason);
-                                                item = item2;
-                                            }
-                                        }
+                                        let item = Nav.focusStep(nextItemInFocusChain(false), Math.max(0, (index == 2 ? 5 : 6) - 1), false);
                                         event.accepted = true;
                                     }
                                     break;
                                 case Qt.Key_Down:
                                     if (!lastInFocusChain && index < (chiakiButtons.count - 3)) {
-                                        let item = nextItemInFocusChain();
-                                        if (item)
-                                            item.forceActiveFocus(Qt.TabFocusReason);
-                                        for(var i = 0; i < 6; i++)
-                                        {
-                                            let item2 = item.nextItemInFocusChain();
-                                            if (item)
-                                            {
-                                                item.forceActiveFocus(Qt.TabFocusReason);
-                                                item = item2;
-                                            }
-                                        }
+                                        let item = Nav.focusStep(nextItemInFocusChain(true), 5, true);
                                         event.accepted = true;
                                     }
                                     break;
@@ -223,35 +189,13 @@ DialogView {
                                     break;
                                 case Qt.Key_Up:
                                     if (!firstInFocusChain && index > 1) {
-                                        let item = nextItemInFocusChain(false);
-                                        if (item)
-                                            item.forceActiveFocus(Qt.TabFocusReason);
-                                        for(var i = 0; i < 6; i++)
-                                        {
-                                            let item2 = item.nextItemInFocusChain(false);
-                                            if (item)
-                                            {
-                                                item.forceActiveFocus(Qt.TabFocusReason);
-                                                item = item2;
-                                            }
-                                        }
+                                        let item = Nav.focusStep(nextItemInFocusChain(false), 5, false);
                                         event.accepted = true;
                                     }
                                     break;
                                 case Qt.Key_Down:
                                     if (!lastInFocusChain && index < (chiakiButtons.count - 3)) {
-                                        let item = nextItemInFocusChain();
-                                        if (item)
-                                            item.forceActiveFocus(Qt.TabFocusReason);
-                                        for(var i = 0; i < 6; i++)
-                                        {
-                                            let item2 = item.nextItemInFocusChain();
-                                            if (item)
-                                            {
-                                                item.forceActiveFocus(Qt.TabFocusReason);
-                                                item = item2;
-                                            }
-                                        }
+                                        let item = Nav.focusStep(nextItemInFocusChain(true), 5, true);
                                         event.accepted = true;
                                     }
                                     break;
@@ -281,7 +225,6 @@ DialogView {
             property int buttonValue
             property int buttonIndex
             property int mappingIndex
-            property bool resetFocus: true
             focus: false
             parent: Overlay.overlay
             x: Math.round((root.width - width) / 2)
@@ -299,18 +242,13 @@ DialogView {
                     Chiaki.controllerMappingButtonQuit();
                 else
                     quitButtonMapping = true;
-                if(resetFocus)
+                let item = chiakiButtons.itemAt(mappingIndex)
+                if(item)
                 {
-                    let item = chiakiButtons.itemAt(mappingIndex)
-                    if(item)
-                    {
-                        let item2 = item.children[buttonIndex + 1];
-                        if(item2)
-                            item2.forceActiveFocus(Qt.TabFocusReason);
-                    }
+                    let item2 = item.children[buttonIndex + 1];
+                    if(item2)
+                        item2.forceActiveFocus(Qt.TabFocusReason);
                 }
-                else
-                    resetFocus = true;
                 buttonLabel.focus = false;
                 focus = false;
             }
@@ -339,7 +277,7 @@ DialogView {
                     dialog.close();
             }
 
-            function onControllerMappingButtonSelected(pressedButton, chiaki_button_value, chiaki_button_name)
+            function onControllerMappingButtonSelected(pressedButton)
             {
                 Chiaki.updateButton(buttonDialog.buttonValue, pressedButton, buttonDialog.buttonIndex);
                 quitButtonMapping = false;

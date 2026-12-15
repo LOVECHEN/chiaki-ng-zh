@@ -36,6 +36,7 @@
 #include <ws2tcpip.h>
 #else
 #include <unistd.h>
+#include <netinet/in.h> // INET6_ADDRSTRLEN
 #endif
 
 #ifdef __cplusplus

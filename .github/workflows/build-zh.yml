@@ -294,7 +294,12 @@ jobs:
           ln -s libvulkan.1.dylib chiaki-ng.app/Contents/Frameworks/vulkan
           codesign --force --entitlements gui/entitlements.xml --deep --sign - chiaki-ng.app
           rm -f chiaki-ng.dmg
-          hdiutil create -srcfolder chiaki-ng.app chiaki-ng.dmg
+          # GitHub macOS runner 上 hdiutil 偶发 "Resource busy"，重试几次
+          for i in 1 2 3 4 5; do
+            hdiutil create -srcfolder chiaki-ng.app chiaki-ng.dmg && break
+            [ "$i" = 5 ] && exit 1
+            echo "hdiutil failed (attempt $i), retrying..."; rm -f chiaki-ng.dmg; sleep 10
+          done
           codesign --force --entitlements gui/entitlements.xml --deep --sign - chiaki-ng.dmg
           cp chiaki-ng.dmg chiaki-ng-macos_arm64-Release.dmg
 
@@ -354,7 +359,7 @@ jobs:
       - name: GUI smoke test (Xvfb, OpenGL)
         working-directory: chiaki-ng
         run: |
-          sudo apt-get -y install xvfb xauth libgl1-mesa-dri libegl1 libgbm1 libdrm2 libvulkan1 mesa-vulkan-drivers \
+          sudo apt-get -y install xvfb xauth libopengl0 libglx0 libgl1-mesa-dri libegl1 libgbm1 libdrm2 libvulkan1 mesa-vulkan-drivers \
             libva2 libva-drm2 libva-x11-2 libva-wayland2 libvdpau1 libpulse0 libasound2t64 \
             libwayland-client0 libwayland-egl1 libwayland-cursor0 libxkbcommon0 libxkbcommon-x11-0 \
             libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 \

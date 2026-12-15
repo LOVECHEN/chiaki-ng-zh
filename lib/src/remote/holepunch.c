@@ -324,6 +324,7 @@ typedef struct session_t
     uint16_t local_port_ctrl;
     uint16_t local_port_data;
     int32_t stun_allocation_increment;
+    bool stun_allocation_tested; // 增量可能为负（含 -1），不能用 -1 当“未测试”标记
     bool stun_random_allocation;
     bool force_port_guessing;
     int port_guessing_count;
@@ -1093,6 +1094,7 @@ CHIAKI_EXPORT Session* chiaki_holepunch_session_init(
     session->local_port_data = 0;
     session->stun_random_allocation = false;
     session->stun_allocation_increment = -1;
+    session->stun_allocation_tested = false;
     session->force_port_guessing = false;
     session->port_guessing_count = RANDOM_ALLOCATION_GUESSES_NUMBER;
     session->port_guessing_socks = RANDOM_ALLOCATION_SOCKS_NUMBER;
@@ -3764,7 +3766,7 @@ static bool upnp_delete_udp_port_mapping(ChiakiLog *log, UPNPGatewayInfo *gw_inf
 static bool get_client_addr_remote_stun(Session *session, char *address, uint16_t *port, chiaki_socket_t *sock)
 {
     // run STUN test if it hasn't been run yet
-    if(session->stun_allocation_increment == -1)
+    if(!session->stun_allocation_tested)
     {
         ChiakiErrorCode err = get_stun_servers(session);
         if(err != CHIAKI_ERR_SUCCESS)
@@ -3776,6 +3778,7 @@ static bool get_client_addr_remote_stun(Session *session, char *address, uint16_
             CHIAKI_LOGE(session->log, "get_client_addr_remote_stun: Failed to get external address");
             return false;
         }
+        session->stun_allocation_tested = true;
         return true;
     }
     if (!stun_get_external_address(session->log, address, port, session->stun_server_list, session->num_stun_servers, sock))
@@ -4531,38 +4534,7 @@ static ChiakiErrorCode check_candidates(
     bool local = false;
     if(selected_candidate->type == CANDIDATE_TYPE_DERIVED)
     {
-        char *search_ptr = strchr(selected_candidate->addr, '.');
-        if(search_ptr)
-        {
-            if (strncmp(selected_candidate->addr, "10.", 4) == 0)
-                local = true;
-            else if (strncmp(selected_candidate->addr, "192.168.", 9) == 0)
-                local = true;
-            else
-            {
-                for (int j = 16; j < 32; j++)
-                {
-                    char compare_addr[9] = {0};
-                    sprintf(compare_addr, "172.%d.", j);
-                    if (strncmp(selected_candidate->addr, compare_addr, 9) == 0)
-                    {
-                        local = true;
-                        break;
-                    }
-                }
-            }
-        }
-        else
-        {
-            if (strncmp(selected_candidate->addr, "FC", 3) == 0)
-                local = true;
-            else if (strncmp(selected_candidate->addr, "fc", 3) == 0)
-                local = true;
-            else if (strncmp(selected_candidate->addr, "FD", 3) == 0)
-                local = true;
-            else if (strncmp(selected_candidate->addr, "fd", 3) == 0)
-                local = true;
-        }
+        local = stun_addr_is_private(selected_candidate->addr);
     }
     if(selected_candidate->type == CANDIDATE_TYPE_LOCAL || local)
     {

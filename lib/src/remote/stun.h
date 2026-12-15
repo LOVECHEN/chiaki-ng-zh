@@ -138,34 +138,37 @@ static void stun_try_servers(ChiakiLog *log, StunServer *servers, size_t num_ser
 }
 
 /**
- * Get external address and port using STUN and determine the port allocation behavior of the NAT.
- *
- * This will try multiple STUN servers, preferring the STUN servers passed by the user, then the
- * STUN server of the Moonlight project, and if that fails, trying other STUN servers in random order.
- *
- * @param log Log context
- * @param[out] address Buffer to store address in
- * @param[out] port Buffer to store port in
- * @return true if successful, false otherwise
+ * 判断地址是否为私网地址：IPv4 RFC1918（10/8、172.16/12、192.168/16）或 IPv6 ULA（fc00::/7）
+ * 按前缀比较（原实现 strncmp 长度多 1，把结尾 NUL 也算进去，导致永远不匹配）
  */
-static bool stun_port_allocation_test(ChiakiLog *log, char *address, uint16_t *port, int32_t *allocation_increment, bool *random_allocation, StunServer *passed_servers, size_t num_passed_servers, chiaki_socket_t *sock)
+static bool stun_addr_is_private(const char *addr)
 {
-    // skip testing if outgoing port changes with same internal ip and port if send to same ip and different port bc that doesn't apply in our case (we will be using a different address anyway)
-    uint16_t ports[STUN_ALLOCATION_TEST_RESPONSES] = {0};
-    char addrs[STUN_ALLOCATION_TEST_RESPONSES][INET6_ADDRSTRLEN];
-    memset(addrs, 0, sizeof(addrs));
-
-    // Try servers preferred by user (i.e., known to be online)
-    stun_try_servers(log, passed_servers, num_passed_servers, ports, addrs, sock);
-    if(ports[STUN_ALLOCATION_TEST_RESPONSES - 1] == 0)
+    if(strchr(addr, '.'))
     {
-        // Shuffle order of servers other than moonlight server
-        StunServer servers[STUN_SERVERS_COUNT];
-        stun_shuffle_servers(servers);
-        // Try other servers
-        stun_try_servers(log, servers, STUN_SERVERS_COUNT, ports, addrs, sock);
+        if(strncmp(addr, "10.", 3) == 0 || strncmp(addr, "192.168.", 8) == 0)
+            return true;
+        if(strncmp(addr, "172.", 4) == 0)
+        {
+            char *end = NULL;
+            long second = strtol(addr + 4, &end, 10);
+            return end != addr + 4 && *end == '.' && second >= 16 && second <= 31;
+        }
+        return false;
     }
-    // The calculation below is kept as-is, it determines the advertised candidates.
+    return (addr[0] == 'f' || addr[0] == 'F') && (addr[1] == 'c' || addr[1] == 'C' || addr[1] == 'd' || addr[1] == 'D');
+}
+
+/**
+ * 由按顺序得到的（最多 4 个）STUN 响应计算外部地址、端口和 NAT 端口分配增量（纯计算，无网络 I/O）
+ *
+ * ports[i] 为 0 表示第 i 次及之后没有响应。
+ * @return 至少有 1 个响应时为 true
+ */
+static bool stun_calc_allocation(ChiakiLog *log, const uint16_t ports[STUN_ALLOCATION_TEST_RESPONSES],
+    const char addrs[STUN_ALLOCATION_TEST_RESPONSES][INET6_ADDRSTRLEN],
+    char *address, uint16_t *port, int32_t *allocation_increment, bool *random_allocation)
+{
+    // 第 i、j 次响应同一外部地址时：增量 = (port_j - port_i) / (j - i)；请求按顺序串行发送
     const uint16_t port1 = ports[0];
     const uint16_t port2 = ports[1];
     const uint16_t port3 = ports[2];
@@ -281,8 +284,9 @@ static bool stun_port_allocation_test(ChiakiLog *log, char *address, uint16_t *p
                     }
                     else
                     {
+                        // 第 1、4 次同地址，跨 3 次请求
                         CHIAKI_LOGW(log, "Calculating packet allocation based on 2 responses with the same address");
-                        *allocation_increment = (port4 - port1) / 4;
+                        *allocation_increment = (port4 - port1) / 3;
                     }
                 }
                 else
@@ -312,21 +316,23 @@ static bool stun_port_allocation_test(ChiakiLog *log, char *address, uint16_t *p
                         }
                         else
                         {
+                            // 第 2、4 次同地址（第 1 次地址不同，不能参与计算）
                             CHIAKI_LOGW(log, "Calculating packet allocation based on 2 responses with the same address");
-                            *allocation_increment = (port4 - port1) / 4;
+                            *allocation_increment = (port4 - port2) / 2;
                         }
                     }
                     else
                     {
+                        // 第 2、3 次同地址（第 1 次地址不同，不能参与计算）
                         CHIAKI_LOGW(log, "Calculating packet allocation based on 2 responses with the same address");
-                        *allocation_increment = (port3 - port1) / 2;
+                        *allocation_increment = port3 - port2;
                     }
 
                 }
                 else if (strcmp(addr3, addr4) == 0)
                 {
                     CHIAKI_LOGW(log, "Calculating packet allocation based on 2 responses with the same address");
-                    *allocation_increment = port3 - port4;
+                    *allocation_increment = port4 - port3;
                 }
                 else
                 {
@@ -372,9 +378,10 @@ static bool stun_port_allocation_test(ChiakiLog *log, char *address, uint16_t *p
         else
         {
             CHIAKI_LOGI(log, "Calculating packet allocation based on 4 responses with the same address");
-            uint16_t increment0 = port2 - port1;
-            uint16_t increment1 = port3 - port2;
-            uint16_t increment2 = port4 - port3;
+            // 有符号：递减分配时增量为负，下游 port_check 按有符号处理回绕
+            int32_t increment0 = port2 - port1;
+            int32_t increment1 = port3 - port2;
+            int32_t increment2 = port4 - port3;
             if((increment0 == increment1) && (increment1 == increment2))
             {
                 *allocation_increment = increment0;
@@ -403,6 +410,37 @@ static bool stun_port_allocation_test(ChiakiLog *log, char *address, uint16_t *p
     }
 
     return true;
+}
+
+/**
+ * Get external address and port using STUN and determine the port allocation behavior of the NAT.
+ *
+ * This will try multiple STUN servers, preferring the STUN servers passed by the user, then the
+ * STUN server of the Moonlight project, and if that fails, trying other STUN servers in random order.
+ *
+ * @param log Log context
+ * @param[out] address Buffer to store address in
+ * @param[out] port Buffer to store port in
+ * @return true if successful, false otherwise
+ */
+static bool stun_port_allocation_test(ChiakiLog *log, char *address, uint16_t *port, int32_t *allocation_increment, bool *random_allocation, StunServer *passed_servers, size_t num_passed_servers, chiaki_socket_t *sock)
+{
+    // skip testing if outgoing port changes with same internal ip and port if send to same ip and different port bc that doesn't apply in our case (we will be using a different address anyway)
+    uint16_t ports[STUN_ALLOCATION_TEST_RESPONSES] = {0};
+    char addrs[STUN_ALLOCATION_TEST_RESPONSES][INET6_ADDRSTRLEN];
+    memset(addrs, 0, sizeof(addrs));
+
+    // Try servers preferred by user (i.e., known to be online)
+    stun_try_servers(log, passed_servers, num_passed_servers, ports, addrs, sock);
+    if(ports[STUN_ALLOCATION_TEST_RESPONSES - 1] == 0)
+    {
+        // Shuffle order of servers other than moonlight server
+        StunServer servers[STUN_SERVERS_COUNT];
+        stun_shuffle_servers(servers);
+        // Try other servers
+        stun_try_servers(log, servers, STUN_SERVERS_COUNT, ports, addrs, sock);
+    }
+    return stun_calc_allocation(log, ports, (const char (*)[INET6_ADDRSTRLEN])addrs, address, port, allocation_increment, random_allocation);
 }
 
 static bool stun_get_external_address_from_server(ChiakiLog *log, StunServer *server, char *address, uint16_t *port, chiaki_socket_t *sock)

@@ -114,6 +114,19 @@ static ChiakiErrorCode rudp_send_message(RudpInstance *rudp, RudpMessage *messag
 }
 
 /**
+ * RUDP 头部 size 字段只有低 12 位表示长度（高 4 位固定 0xC 标志），长度超限会污染标志位，直接拒绝
+ */
+static ChiakiErrorCode rudp_check_length(RudpInstance *rudp, size_t length)
+{
+    if(length > 0x0FFF)
+    {
+        CHIAKI_LOGE(rudp->log, "RUDP message length %zu exceeds 12-bit size field", length);
+        return CHIAKI_ERR_BUF_TOO_SMALL;
+    }
+    return CHIAKI_ERR_SUCCESS;
+}
+
+/**
  * Fills the first RUDP_HANDSHAKE_HEADER_SIZE bytes of init and cookie requests
  */
 static void rudp_fill_handshake_header(uint8_t *data, uint16_t local_counter, uint32_t header)
@@ -143,6 +156,8 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_rudp_send_init_message(RudpInstance *rudp)
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_rudp_send_cookie_message(RudpInstance *rudp, uint8_t *response_buf, size_t response_size)
 {
+    if(rudp_check_length(rudp, 8 + RUDP_HANDSHAKE_HEADER_SIZE + response_size) != CHIAKI_ERR_SUCCESS)
+        return CHIAKI_ERR_BUF_TOO_SMALL;
     RudpMessage message;
     uint16_t local_counter = get_then_increase_counter(rudp, NULL);
     message.type = COOKIE_REQUEST;
@@ -160,6 +175,8 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_rudp_send_cookie_message(RudpInstance *rudp
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_rudp_send_session_message(RudpInstance *rudp, uint16_t remote_counter, uint8_t *session_msg, size_t session_msg_size)
 {
+    if(rudp_check_length(rudp, 8 + 2 + session_msg_size) != CHIAKI_ERR_SUCCESS)
+        return CHIAKI_ERR_BUF_TOO_SMALL;
     RudpMessage subMessage;
     uint16_t local_counter = get_then_increase_counter(rudp, NULL);
     subMessage.type = CTRL_MESSAGE;
@@ -205,6 +222,8 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_rudp_send_ack_message(RudpInstance *rudp, u
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_rudp_send_ctrl_message(RudpInstance *rudp, uint8_t *ctrl_message, size_t ctrl_message_size)
 {
+    if(rudp_check_length(rudp, 8 + 2 + ctrl_message_size) != CHIAKI_ERR_SUCCESS)
+        return CHIAKI_ERR_BUF_TOO_SMALL;
     RudpMessage message;
     uint16_t counter_ack;
     uint16_t counter = get_then_increase_counter(rudp, &counter_ack);

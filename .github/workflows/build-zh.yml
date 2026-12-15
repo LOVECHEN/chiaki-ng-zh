@@ -354,7 +354,16 @@ jobs:
       - name: GUI smoke test (Xvfb, OpenGL)
         working-directory: chiaki-ng
         run: |
-          sudo apt-get -y install xvfb xauth libgl1-mesa-dri libegl1 libxkbcommon-x11-0 libxcb-cursor0 > /dev/null
+          sudo apt-get -y install xvfb xauth libgl1-mesa-dri libegl1 libgbm1 libdrm2 libvulkan1 mesa-vulkan-drivers \
+            libva2 libva-drm2 libva-x11-2 libva-wayland2 libvdpau1 libpulse0 libasound2t64 \
+            libwayland-client0 libwayland-egl1 libwayland-cursor0 libxkbcommon0 libxkbcommon-x11-0 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 \
+            libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libxcb-xfixes0 libnss3 libxcomposite1 libxdamage1 \
+            libxrandr2 libxtst6 libxkbfile1 libxshmfence1 > /dev/null
+          # 诊断：列出 AppImage 内二进制与库在本机缺失的依赖
+          ./appimage/chiaki-ng.AppImage_x86_64 --appimage-extract > /dev/null
+          find squashfs-root -type f \( -name "*.so*" -o -path "*/bin/*" \) -exec ldd {} \; 2>/dev/null | grep "not found" | sort -u || true
+          rm -rf squashfs-root
           export APPIMAGE_EXTRACT_AND_RUN=1 QT_QPA_PLATFORM=xcb QT_LOGGING_RULES="qt.qml.*=true;js=true"
           set +e
           timeout 25 xvfb-run -a -s "-screen 0 1280x800x24" ./appimage/chiaki-ng.AppImage_x86_64 --opengl > smoke.log 2>&1

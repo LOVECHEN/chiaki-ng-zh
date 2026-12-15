@@ -449,7 +449,6 @@ static void ctrl_rudp_append_ctrl_message(ChiakiCtrl *ctrl, const RudpMessage *m
 static void *ctrl_thread_func(void *user)
 {
 	ChiakiCtrl *ctrl = user;
-	chiaki_thread_set_affinity(CHIAKI_THREAD_NAME_CTRL);
 
 	ChiakiErrorCode err = chiaki_mutex_lock(&ctrl->notif_mutex);
 	assert(err == CHIAKI_ERR_SUCCESS);

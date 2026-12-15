@@ -319,7 +319,6 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_discovery_thread_stop(ChiakiDiscoveryThread
  */
 static void discovery_thread_run(ChiakiDiscoveryThread *thread, bool oneshot)
 {
-	chiaki_thread_set_affinity(CHIAKI_THREAD_NAME_DISCOVERY);
 	ChiakiDiscovery *discovery = thread->discovery;
 
 	while(1)

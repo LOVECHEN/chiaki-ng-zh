@@ -988,7 +988,6 @@ static uint64_t takion_av_queues_next_timeout_ms(ChiakiTakion *takion)
 static void *takion_thread_func(void *user)
 {
 	ChiakiTakion *takion = user;
-	chiaki_thread_set_affinity(CHIAKI_THREAD_NAME_TAKION);
 
 	takion->video_queue_initialized = false;
 	takion->video_queue_head_wait_start_us = 0;

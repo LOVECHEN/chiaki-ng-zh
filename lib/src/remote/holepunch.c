@@ -346,7 +346,6 @@ typedef struct session_t
     char client_local_ip[INET6_ADDRSTRLEN];
 
     char* ws_fqdn;
-    char* ws_fqdn_override;
     ChiakiThread ws_thread;
     bool ws_thread_created;
     NotificationQueue* ws_notification_queue;
@@ -1075,7 +1074,6 @@ CHIAKI_EXPORT Session* chiaki_holepunch_session_init(
     session->session_id_header = NULL;
 
     session->ws_fqdn = NULL;
-    session->ws_fqdn_override = NULL;
     session->ws_notification_queue = createNq();
     if(!session->ws_notification_queue)
         goto error_oauth;
@@ -1239,22 +1237,9 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_upnp_discover(Session *session)
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_create(Session* session)
 {
-    ChiakiErrorCode err = CHIAKI_ERR_SUCCESS;
-    if(session->ws_fqdn_override)
-    {
-        if(session->ws_fqdn)
-            free(session->ws_fqdn);
-        session->ws_fqdn = strdup(session->ws_fqdn_override);
-        if(!session->ws_fqdn)
-            return CHIAKI_ERR_MEMORY;
-        CHIAKI_LOGW(session->log, "chiaki_holepunch_session_create: using overridden websocket FQDN %s", session->ws_fqdn);
-    }
-    else
-    {
-        err = get_websocket_fqdn(session, &session->ws_fqdn);
-        if (err != CHIAKI_ERR_SUCCESS)
-            return err;
-    }
+    ChiakiErrorCode err = get_websocket_fqdn(session, &session->ws_fqdn);
+    if (err != CHIAKI_ERR_SUCCESS)
+        return err;
     if(hp_consume_cancel(session))
     {
         CHIAKI_LOGI(session->log, "chiaki_holepunch_session_create: canceled");
@@ -1992,17 +1977,6 @@ CHIAKI_EXPORT void chiaki_holepunch_session_force_port_guessing(Session *session
     session->force_port_guessing = enabled;
 }
 
-CHIAKI_EXPORT void chiaki_holepunch_session_set_ws_fqdn_override(Session *session, const char *fqdn)
-{
-    if(session->ws_fqdn_override)
-    {
-        free(session->ws_fqdn_override);
-        session->ws_fqdn_override = NULL;
-    }
-    if(fqdn && *fqdn)
-        session->ws_fqdn_override = strdup(fqdn);
-}
-
 CHIAKI_EXPORT void chiaki_holepunch_session_set_port_guessing_ports(Session* session, int count)
 {
     if(count > 0)
@@ -2104,7 +2078,6 @@ CHIAKI_EXPORT void chiaki_holepunch_session_fini(Session* session)
     free(session->session_id_header);
     free(session->online_id);
     free(session->ws_fqdn);
-    free(session->ws_fqdn_override);
     if (session->ws_notification_queue)
     {
         chiaki_mutex_lock(&session->notif_mutex);
@@ -2349,7 +2322,6 @@ static void* websocket_thread_func(void *user) {
         .user = session,
         .deadline_ms = chiaki_time_now_monotonic_ms() + SESSION_CREATION_TIMEOUT_SEC * 1000,
     };
-    chiaki_thread_set_affinity(CHIAKI_THREAD_NAME_HOLEPUNCH);
 
     char ws_url[128] = {0};
     snprintf(ws_url, sizeof(ws_url), "wss://%s/np/pushNotification", session->ws_fqdn);

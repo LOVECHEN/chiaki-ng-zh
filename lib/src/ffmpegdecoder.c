@@ -340,15 +340,3 @@ CHIAKI_EXPORT void chiaki_ffmpeg_frame_get_timing(
 	*out_duration = 1.0 / fps;
 }
 
-CHIAKI_EXPORT enum AVPixelFormat chiaki_ffmpeg_decoder_get_pixel_format(ChiakiFfmpegDecoder *decoder)
-{
-	if (decoder->hw_device_ctx) {
-		return decoder->hdr_enabled
-			? AV_PIX_FMT_P010LE
-			: AV_PIX_FMT_NV12;
-	} else {
-		return decoder->hdr_enabled
-			? AV_PIX_FMT_YUV420P10LE
-			: AV_PIX_FMT_YUV420P;
-	}
-}

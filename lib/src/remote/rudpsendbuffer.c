@@ -7,7 +7,6 @@
 
 #include <string.h>
 #include <assert.h>
-#include <stdio.h>
 #ifdef _WIN32
 #include <winsock2.h>
 #else
@@ -17,7 +16,6 @@
 #define RUDP_DATA_RESEND_TIMEOUT_MS 400
 #define RUDP_DATA_RESEND_WAKEUP_TIMEOUT_MS (RUDP_DATA_RESEND_TIMEOUT_MS/2)
 #define RUDP_DATA_RESEND_TRIES_MAX 25
-#define RUDP_SEND_BUFFER_SIZE 16
 
 #endif
 
@@ -77,7 +75,11 @@ error_mutex:
 
 CHIAKI_EXPORT void chiaki_rudp_send_buffer_fini(ChiakiRudpSendBuffer *send_buffer)
 {
+	// should_stop must be written under the mutex, otherwise the wakeup can get lost
+	// if the thread has just evaluated its predicate but not yet entered the wait.
+	chiaki_mutex_lock(&send_buffer->mutex);
 	send_buffer->should_stop = true;
+	chiaki_mutex_unlock(&send_buffer->mutex);
 	ChiakiErrorCode err = chiaki_cond_signal(&send_buffer->cond);
 	assert(err == CHIAKI_ERR_SUCCESS);
 	err = chiaki_thread_join(&send_buffer->thread, NULL);
@@ -89,47 +91,6 @@ CHIAKI_EXPORT void chiaki_rudp_send_buffer_fini(ChiakiRudpSendBuffer *send_buffe
 	chiaki_cond_fini(&send_buffer->cond);
 	chiaki_mutex_fini(&send_buffer->mutex);
 	free(send_buffer->packets);
-}
-
-static void GetRudpPacketType(ChiakiRudpSendBuffer *send_buffer, uint16_t packet_type, char *ptype)
-{
-    RudpPacketType type = htons(packet_type);
-    switch(type)
-    {
-        case INIT_REQUEST:
-			strcpy(ptype, "Init Request");
-			break;
-        case INIT_RESPONSE:
-            strcpy(ptype, "Init Response");
-			break;
-        case COOKIE_REQUEST:
-			strcpy(ptype, "Cookie Request");
-            break;
-        case COOKIE_RESPONSE:
-            strcpy(ptype, "Cookie Response");
-			break;
-        case SESSION_MESSAGE:
-			strcpy(ptype, "Session Message");
-            break;
-        case STREAM_CONNECTION_SWITCH_ACK:
-			strcpy(ptype, "Takion Switch Ack");
-            break;
-        case ACK:
-            strcpy(ptype, "Ack");
-			break;
-        case CTRL_MESSAGE:
-            strcpy(ptype, "Ctrl Message");
-			break;
-        case UNKNOWN:
-            strcpy(ptype, "Unknown");
-			break;
-        case FINISH:
-			strcpy(ptype, "Finish");
-            break;
-        default:
-			sprintf(ptype, "Undefined packet type 0x%04x", type);
-			break;
-    }
 }
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_rudp_send_buffer_push(ChiakiRudpSendBuffer *send_buffer, ChiakiSeqNum16 seq_num, uint8_t *buf, size_t buf_size)
@@ -283,6 +244,24 @@ static void *rudp_send_buffer_thread_func(void *user)
 	return NULL;
 }
 
+/**
+ * Remove the packet at index i and free its buffer. Must be called with the mutex held.
+ */
+static void rudp_send_buffer_remove_locked(ChiakiRudpSendBuffer *send_buffer, size_t i)
+{
+	free(send_buffer->packets[i].buf);
+	if(i + 1 < send_buffer->packets_count)
+	{
+		memmove(send_buffer->packets + i,
+				send_buffer->packets + i + 1,
+				(send_buffer->packets_count - (i + 1)) * sizeof(ChiakiRudpSendBufferPacket));
+	}
+	send_buffer->packets_count--;
+}
+
+/**
+ * Called from the send buffer thread with the mutex held.
+ */
 static void rudp_send_buffer_resend(ChiakiRudpSendBuffer *send_buffer)
 {
 	if(!send_buffer->rudp)
@@ -290,7 +269,8 @@ static void rudp_send_buffer_resend(ChiakiRudpSendBuffer *send_buffer)
 
 	uint64_t now = chiaki_time_now_monotonic_ms();
 
-	for(size_t i=0; i<send_buffer->packets_count; i++)
+	size_t i = 0;
+	while(i < send_buffer->packets_count)
 	{
 		ChiakiRudpSendBufferPacket *packet = &send_buffer->packets[i];
 		if(now - packet->last_send_ms > RUDP_DATA_RESEND_TIMEOUT_MS)
@@ -298,22 +278,24 @@ static void rudp_send_buffer_resend(ChiakiRudpSendBuffer *send_buffer)
 			if(packet->tries >= RUDP_DATA_RESEND_TRIES_MAX)
 			{
 				CHIAKI_LOGI(send_buffer->log, "Hit max retries of %d tries giving up on packet with seqnum %#lx", RUDP_DATA_RESEND_TRIES_MAX, (unsigned long)packet->seq_num);
-				ChiakiSeqNum16 ack_seq_nums[RUDP_SEND_BUFFER_SIZE];
-				size_t ack_seq_nums_count;
-				chiaki_mutex_unlock(&send_buffer->mutex);
-				chiaki_rudp_send_buffer_ack(send_buffer, packet->seq_num, ack_seq_nums, &ack_seq_nums_count);
-				chiaki_mutex_lock(&send_buffer->mutex);
-				if(i > 0)
-					i-= 1;
+				// remove while still holding the lock, the next packet moves into slot i
+				rudp_send_buffer_remove_locked(send_buffer, i);
 				continue;
 			}
-			char packet_type[29] = {0};
-			GetRudpPacketType(send_buffer, *((uint16_t *)(packet->buf + 6)), packet_type);
-			CHIAKI_LOGI(send_buffer->log, "rudp Send Buffer re-sending packet with seqnum %#lx and type %s, tries: %llu", (unsigned long)packet->seq_num, packet_type, (unsigned long long)packet->tries);
+			uint16_t packet_type_be = 0;
+			if(packet->buf_size >= 8)
+				memcpy(&packet_type_be, packet->buf + 6, sizeof(packet_type_be));
+			RudpPacketType packet_type = (RudpPacketType)ntohs(packet_type_be);
+			const char *packet_type_str = chiaki_rudp_packet_type_str(packet_type);
+			if(packet_type_str)
+				CHIAKI_LOGI(send_buffer->log, "rudp Send Buffer re-sending packet with seqnum %#lx and type %s, tries: %llu", (unsigned long)packet->seq_num, packet_type_str, (unsigned long long)packet->tries);
+			else
+				CHIAKI_LOGI(send_buffer->log, "rudp Send Buffer re-sending packet with seqnum %#lx and type Undefined packet type 0x%04x, tries: %llu", (unsigned long)packet->seq_num, (unsigned int)packet_type, (unsigned long long)packet->tries);
 			packet->last_send_ms = now;
 			chiaki_rudp_send_raw(send_buffer->rudp, packet->buf, packet->buf_size);
 			packet->tries++;
 		}
+		i++;
 	}
 }
 

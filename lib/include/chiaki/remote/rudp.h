@@ -42,8 +42,6 @@ typedef enum rudp_packet_type_t
     ACK = 0x2430,
     CTRL_MESSAGE = 0x0230,
     UNKNOWN = 0x022F,
-    OFFSET8 = 0x1230,
-    OFFSET10 = 0x2630,
     FINISH = 0xC000,
 } RudpPacketType;
 
@@ -57,7 +55,6 @@ struct rudp_message_t
     size_t data_size;
     uint16_t remote_counter;
     RudpMessage *subMessage;
-    uint16_t subMessage_size;
 };
 
 /**
@@ -233,6 +230,14 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_rudp_ack_packet(ChiakiRudp rudp, uint16_t c
 CHIAKI_EXPORT void chiaki_rudp_print_message(ChiakiRudp rudp, RudpMessage *message);
 
 CHIAKI_EXPORT void chiaki_rudp_message_pointers_free(RudpMessage *message);
+
+/**
+ * Get a human readable name of a rudp packet type
+ *
+ * @param[in] type The packet type (host byte order)
+ * @return The name or NULL if the type is unknown
+*/
+CHIAKI_EXPORT const char *chiaki_rudp_packet_type_str(RudpPacketType type);
 
 /**
  * Terminate rudp instance

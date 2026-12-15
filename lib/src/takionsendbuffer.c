@@ -67,7 +67,11 @@ error_packets:
 
 CHIAKI_EXPORT void chiaki_takion_send_buffer_fini(ChiakiTakionSendBuffer *send_buffer)
 {
+	// should_stop must be written under the mutex, otherwise the wakeup can get lost
+	// if the thread has just evaluated its predicate but not yet entered the wait.
+	chiaki_mutex_lock(&send_buffer->mutex);
 	send_buffer->should_stop = true;
+	chiaki_mutex_unlock(&send_buffer->mutex);
 	ChiakiErrorCode err = chiaki_cond_signal(&send_buffer->cond);
 	assert(err == CHIAKI_ERR_SUCCESS);
 	err = chiaki_thread_join(&send_buffer->thread, NULL);

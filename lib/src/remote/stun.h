@@ -1,7 +1,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <inttypes.h>
 
 #ifdef _WIN32
@@ -14,7 +13,6 @@
 #endif
 
 #include <chiaki/log.h>
-#include <chiaki/seqnum.h>
 #include <chiaki/sock.h>
 #include <chiaki/random.h>
 
@@ -29,6 +27,7 @@
 #define STUN_ATTRIB_XOR_MAPPED_ADDRESS 0x0020
 #define STUN_MAPPED_ADDR_FAMILY_IPV4 0x01
 #define STUN_MAPPED_ADDR_FAMILY_IPV6 0x02
+#define STUN_ALLOCATION_TEST_RESPONSES 4
 
 
 typedef struct stun_server_t {
@@ -36,7 +35,8 @@ typedef struct stun_server_t {
     uint16_t port;
 } StunServer;
 
-StunServer STUN_SERVERS[] = {
+// Never modified, callers shuffle a copy (see stun_shuffle_servers)
+static StunServer STUN_SERVERS[] = {
     {"stun.moonlight-stream.org", 3478},
     {"stun.l.google.com", 19302},
     {"stun.l.google.com", 19305},
@@ -49,66 +49,27 @@ StunServer STUN_SERVERS[] = {
     {"stun4.l.google.com", 19302},
     {"stun4.l.google.com", 19305}
 };
+#define STUN_SERVERS_COUNT (sizeof(STUN_SERVERS) / sizeof(STUN_SERVERS[0]))
 
-static bool stun_get_external_address_from_server(ChiakiLog *log, StunServer *server, char *address, uint16_t *port, chiaki_socket_t *sock, bool ipv4);
+static bool stun_get_external_address_from_server(ChiakiLog *log, StunServer *server, char *address, uint16_t *port, chiaki_socket_t *sock);
 
 /**
- * Get external address and port using STUN.
+ * Copies the built-in STUN servers to out and shuffles all of them except for the
+ * first one (the Moonlight server, which is always tried first).
  *
- * This will try multiple STUN servers, preferring the STUN server of the Moonlight
- * project, and if that fails, trying other STUN servers in random order.
- *
- * @param log Log context
- * @param[out] address Buffer to store address in
- * @param[out] port Buffer to store port in
- * @return true if successful, false otherwise
+ * @param[out] out Array of at least STUN_SERVERS_COUNT entries
  */
-static bool stun_get_external_address(ChiakiLog *log, char *address, uint16_t *port, StunServer *passed_servers, size_t num_passed_servers, chiaki_socket_t *sock, bool ipv4)
+static void stun_shuffle_servers(StunServer *out)
 {
-    // Try servers preferred by user (i.e., known to be online)
-    bool ipv6_tried = false;
-    if(num_passed_servers > 0)
+    memcpy(out, STUN_SERVERS, sizeof(STUN_SERVERS));
+    // Fisher-Yates over the indices 1..n-1
+    for (size_t i = STUN_SERVERS_COUNT - 1; i > 1; i--)
     {
-       for (int i = 0; i < num_passed_servers; i++)
-        {
-            if(CHIAKI_SOCKET_IS_INVALID(*sock))
-                return false;
-            if (stun_get_external_address_from_server(log, &passed_servers[i], address, port, sock, ipv4))
-                return true;
-            CHIAKI_LOGW(log, "Failed to get external address from %s:%d, retrying with another STUN server...", passed_servers[i].host, passed_servers[i].port);
-            // Only try 1 IPV6 server
-            if(!ipv4)
-            {
-                ipv6_tried = true;
-                break;
-            }
-        }
+        size_t j = 1 + (size_t)(chiaki_random_32() % (uint32_t)i);
+        StunServer temp = out[i];
+        out[i] = out[j];
+        out[j] = temp;
     }
-    if(ipv4 || !ipv6_tried)
-    {
-        // Shuffle order of servers other than moonlight server
-        size_t num_servers = sizeof(STUN_SERVERS) / sizeof(StunServer);
-        for (int i = num_servers - 1; i > 1; i--) {
-            int j = 1 + chiaki_random_32() % (i - 1);
-            StunServer temp = STUN_SERVERS[i];
-            STUN_SERVERS[i] = STUN_SERVERS[j];
-            STUN_SERVERS[j] = temp;
-        }
-        // Try other servers
-        for (int i = 0; i < num_servers; i++) {
-            if(CHIAKI_SOCKET_IS_INVALID(*sock))
-                return false;
-            if (stun_get_external_address_from_server(log, &STUN_SERVERS[i], address, port, sock, ipv4)) {
-                return true;
-            }
-            CHIAKI_LOGW(log, "Failed to get external address from %s:%d, retrying with another STUN server...", STUN_SERVERS[i].host, STUN_SERVERS[i].port);
-            // Only try 1 IPV6 server
-            if(!ipv4)
-                break;
-        }
-    }
-    CHIAKI_LOGE(log, "Failed to get external address from any STUN server.");
-    return false;
 }
 
 /**
@@ -122,118 +83,98 @@ static bool stun_get_external_address(ChiakiLog *log, char *address, uint16_t *p
  * @param[out] port Buffer to store port in
  * @return true if successful, false otherwise
  */
-CHIAKI_EXPORT bool stun_port_allocation_test(ChiakiLog *log, char *address, uint16_t *port, int32_t *allocation_increment, bool *random_allocation, StunServer *passed_servers, size_t num_passed_servers, chiaki_socket_t *sock)
+static bool stun_get_external_address(ChiakiLog *log, char *address, uint16_t *port, StunServer *passed_servers, size_t num_passed_servers, chiaki_socket_t *sock)
+{
+    // Try servers preferred by user (i.e., known to be online)
+    for (size_t i = 0; i < num_passed_servers; i++)
+    {
+        if(CHIAKI_SOCKET_IS_INVALID(*sock))
+            return false;
+        if (stun_get_external_address_from_server(log, &passed_servers[i], address, port, sock))
+            return true;
+        CHIAKI_LOGW(log, "Failed to get external address from %s:%d, retrying with another STUN server...", passed_servers[i].host, passed_servers[i].port);
+    }
+    // Shuffle order of servers other than moonlight server
+    StunServer servers[STUN_SERVERS_COUNT];
+    stun_shuffle_servers(servers);
+    // Try other servers
+    for (size_t i = 0; i < STUN_SERVERS_COUNT; i++) {
+        if(CHIAKI_SOCKET_IS_INVALID(*sock))
+            return false;
+        if (stun_get_external_address_from_server(log, &servers[i], address, port, sock)) {
+            return true;
+        }
+        CHIAKI_LOGW(log, "Failed to get external address from %s:%d, retrying with another STUN server...", servers[i].host, servers[i].port);
+    }
+    CHIAKI_LOGE(log, "Failed to get external address from any STUN server.");
+    return false;
+}
+
+/**
+ * Queries the given servers in order, each successful response fills the next free slot
+ * (port == 0) of ports/addrs. Stops when all slots are filled or the socket became invalid.
+ */
+static void stun_try_servers(ChiakiLog *log, StunServer *servers, size_t num_servers,
+    uint16_t ports[STUN_ALLOCATION_TEST_RESPONSES], char addrs[STUN_ALLOCATION_TEST_RESPONSES][INET6_ADDRSTRLEN], chiaki_socket_t *sock)
+{
+    for (size_t i = 0; i < num_servers; i++)
+    {
+        size_t slot = 0;
+        while (slot < STUN_ALLOCATION_TEST_RESPONSES && ports[slot] != 0)
+            slot++;
+        if (slot >= STUN_ALLOCATION_TEST_RESPONSES)
+            break;
+        if(CHIAKI_SOCKET_IS_INVALID(*sock))
+            break;
+        if (stun_get_external_address_from_server(log, &servers[i], addrs[slot], &ports[slot], sock))
+        {
+            CHIAKI_LOGV(log, "Got response from STUN server %s:%d", servers[i].host, servers[i].port);
+            if (slot == STUN_ALLOCATION_TEST_RESPONSES - 1)
+                break;
+        }
+        else
+            CHIAKI_LOGW(log, "Failed to get external address from %s:%d, retrying with another STUN server...", servers[i].host, servers[i].port);
+    }
+}
+
+/**
+ * Get external address and port using STUN and determine the port allocation behavior of the NAT.
+ *
+ * This will try multiple STUN servers, preferring the STUN servers passed by the user, then the
+ * STUN server of the Moonlight project, and if that fails, trying other STUN servers in random order.
+ *
+ * @param log Log context
+ * @param[out] address Buffer to store address in
+ * @param[out] port Buffer to store port in
+ * @return true if successful, false otherwise
+ */
+static bool stun_port_allocation_test(ChiakiLog *log, char *address, uint16_t *port, int32_t *allocation_increment, bool *random_allocation, StunServer *passed_servers, size_t num_passed_servers, chiaki_socket_t *sock)
 {
     // skip testing if outgoing port changes with same internal ip and port if send to same ip and different port bc that doesn't apply in our case (we will be using a different address anyway)
-    uint16_t port1 = 0;
-    uint16_t port2 = 0;
-    uint16_t port3 = 0;
-    uint16_t port4 = 0;
-    char addr1[INET6_ADDRSTRLEN];
-    char addr2[INET6_ADDRSTRLEN];
-    char addr3[INET6_ADDRSTRLEN];
-    char addr4[INET6_ADDRSTRLEN];
+    uint16_t ports[STUN_ALLOCATION_TEST_RESPONSES] = {0};
+    char addrs[STUN_ALLOCATION_TEST_RESPONSES][INET6_ADDRSTRLEN];
+    memset(addrs, 0, sizeof(addrs));
 
     // Try servers preferred by user (i.e., known to be online)
-    if(num_passed_servers > 0)
+    stun_try_servers(log, passed_servers, num_passed_servers, ports, addrs, sock);
+    if(ports[STUN_ALLOCATION_TEST_RESPONSES - 1] == 0)
     {
-        for (int i = 0; i < num_passed_servers; i++)
-        {
-            if(port1 == 0)
-            {
-                if(CHIAKI_SOCKET_IS_INVALID(*sock))
-                    break;
-                if (!stun_get_external_address_from_server(log, &passed_servers[i], addr1, &port1, sock, true))
-                    CHIAKI_LOGW(log, "Failed to get external address from %s:%d, retrying with another STUN server...", passed_servers[i].host, passed_servers[i].port);
-                else
-                    CHIAKI_LOGV(log, "Got response from STUN server %s:%d", passed_servers[i].host, passed_servers[i].port);
-            }
-            else if(port2 == 0)
-            {
-                if(CHIAKI_SOCKET_IS_INVALID(*sock))
-                    break;
-                if (!stun_get_external_address_from_server(log, &passed_servers[i], addr2, &port2, sock, true))
-                    CHIAKI_LOGW(log, "Failed to get external address from %s:%d, retrying with another STUN server...", passed_servers[i].host, passed_servers[i].port);
-                else
-                    CHIAKI_LOGV(log, "Got response from STUN server %s:%d", passed_servers[i].host, passed_servers[i].port);
-            }
-            else if(port3 == 0)
-            {
-                if(CHIAKI_SOCKET_IS_INVALID(*sock))
-                    break;
-                if (!stun_get_external_address_from_server(log, &passed_servers[i], addr3, &port3, sock, true))
-                    CHIAKI_LOGW(log, "Failed to get external address from %s:%d, retrying with another STUN server...", passed_servers[i].host, passed_servers[i].port);
-                else
-                    CHIAKI_LOGV(log, "Got response from STUN server %s:%d", passed_servers[i].host, passed_servers[i].port);
-            }
-            else if(port4 == 0)
-            {
-                if(CHIAKI_SOCKET_IS_INVALID(*sock))
-                    break;
-                if (stun_get_external_address_from_server(log, &passed_servers[i], addr4, &port4, sock, true))
-                {
-                    CHIAKI_LOGV(log, "Got response from STUN server %s:%d", passed_servers[i].host, passed_servers[i].port);
-                    break;
-                }
-                else
-                    CHIAKI_LOGW(log, "Failed to get external address from %s:%d, retrying with another STUN server...", passed_servers[i].host, passed_servers[i].port);
-            }
-        }
-    }
-    if(port4 == 0)
-    {
-        size_t num_servers = sizeof(STUN_SERVERS) / sizeof(StunServer);
         // Shuffle order of servers other than moonlight server
-        for (int i = num_servers - 1; i > 1; i--) {
-            int j = (chiaki_random_32() % (i - 1)) + 1;
-            StunServer temp = STUN_SERVERS[i];
-            STUN_SERVERS[i] = STUN_SERVERS[j];
-            STUN_SERVERS[j] = temp;
-        }
+        StunServer servers[STUN_SERVERS_COUNT];
+        stun_shuffle_servers(servers);
         // Try other servers
-        for (int i = 0; i < num_servers; i++)
-        {
-            if(port1 == 0)
-            {
-                if(CHIAKI_SOCKET_IS_INVALID(*sock))
-                    break;
-                if (!stun_get_external_address_from_server(log, &STUN_SERVERS[i], addr1, &port1, sock, true))
-                    CHIAKI_LOGW(log, "Failed to get external address from %s:%d, retrying with another STUN server...", STUN_SERVERS[i].host, STUN_SERVERS[i].port);
-                else
-                    CHIAKI_LOGV(log, "Got response from STUN server %s:%d", STUN_SERVERS[i].host, STUN_SERVERS[i].port);
-            }
-            else if(port2 == 0)
-            {
-                if(CHIAKI_SOCKET_IS_INVALID(*sock))
-                    break;
-                if (!stun_get_external_address_from_server(log, &STUN_SERVERS[i], addr2, &port2, sock, true))
-                    CHIAKI_LOGW(log, "Failed to get external address from %s:%d, retrying with another STUN server...", STUN_SERVERS[i].host, STUN_SERVERS[i].port);
-                else
-                    CHIAKI_LOGV(log, "Got response from STUN server %s:%d", STUN_SERVERS[i].host, STUN_SERVERS[i].port);
-            }
-            else if(port3 == 0)
-            {
-                if(CHIAKI_SOCKET_IS_INVALID(*sock))
-                    break;
-                if (!stun_get_external_address_from_server(log, &STUN_SERVERS[i], addr3, &port3, sock, true))
-                    CHIAKI_LOGW(log, "Failed to get external address from %s:%d, retrying with another STUN server...", STUN_SERVERS[i].host, STUN_SERVERS[i].port);
-                else
-                    CHIAKI_LOGV(log, "Got response from STUN server %s:%d", STUN_SERVERS[i].host, STUN_SERVERS[i].port);
-            }
-            else if(port4 == 0)
-            {
-                if(CHIAKI_SOCKET_IS_INVALID(*sock))
-                    break;
-                if (stun_get_external_address_from_server(log, &STUN_SERVERS[i], addr4, &port4, sock, true))
-                {
-                    CHIAKI_LOGV(log, "Got response from STUN server %s:%d", STUN_SERVERS[i].host, STUN_SERVERS[i].port);
-                    break;
-                }
-                else
-                    CHIAKI_LOGW(log, "Failed to get external address from %s:%d, retrying with another STUN server...", STUN_SERVERS[i].host, STUN_SERVERS[i].port);
-            }
-        }
+        stun_try_servers(log, servers, STUN_SERVERS_COUNT, ports, addrs, sock);
     }
+    // The calculation below is kept as-is, it determines the advertised candidates.
+    const uint16_t port1 = ports[0];
+    const uint16_t port2 = ports[1];
+    const uint16_t port3 = ports[2];
+    const uint16_t port4 = ports[3];
+    const char *addr1 = addrs[0];
+    const char *addr2 = addrs[1];
+    const char *addr3 = addrs[2];
+    const char *addr4 = addrs[3];
+
     // No servers returned
     if(port1 == 0)
     {
@@ -245,14 +186,14 @@ CHIAKI_EXPORT bool stun_port_allocation_test(ChiakiLog *log, char *address, uint
     {
         CHIAKI_LOGW(log, "Only 1 STUN server responded for packet allocation calculation.");
         CHIAKI_LOGW(log, "Couldn't determine packet allocation because not enough STUN servers responded.");
-        memcpy(address, addr1, sizeof(addr1));
+        memcpy(address, addr1, sizeof(addrs[0]));
         *port = port1;
         *allocation_increment = 0;
     }
     // 2 servers returned
     else if(port3 == 0)
     {
-        memcpy(address, addr2, sizeof(addr2));
+        memcpy(address, addr2, sizeof(addrs[1]));
         CHIAKI_LOGW(log, "Only 2 STUN servers responded for packet allocation calculation.");
         // address changed between requests use most recent one
         if(strcmp(addr1, addr2) != 0)
@@ -271,7 +212,7 @@ CHIAKI_EXPORT bool stun_port_allocation_test(ChiakiLog *log, char *address, uint
     else if(port4 == 0)
     {
         CHIAKI_LOGW(log, "Only 3 STUN servers responded for packet allocation calculation.");
-        memcpy(address, addr3, sizeof(addr3));
+        memcpy(address, addr3, sizeof(addrs[2]));
         if(strcmp(addr1, addr2) != 0)
         {
             if(strcmp(addr1, addr3) == 0)
@@ -317,7 +258,7 @@ CHIAKI_EXPORT bool stun_port_allocation_test(ChiakiLog *log, char *address, uint
     // all 4 servers returned
     else
     {
-        memcpy(address, addr4, sizeof(addr4));
+        memcpy(address, addr4, sizeof(addrs[3]));
         *port = port4;
         if(strcmp(addr1, addr2) != 0)
         {
@@ -464,38 +405,36 @@ CHIAKI_EXPORT bool stun_port_allocation_test(ChiakiLog *log, char *address, uint
     return true;
 }
 
-static bool stun_get_external_address_from_server(ChiakiLog *log, StunServer *server, char *address, uint16_t *port, chiaki_socket_t *sock, bool ipv4)
+static bool stun_get_external_address_from_server(ChiakiLog *log, StunServer *server, char *address, uint16_t *port, chiaki_socket_t *sock)
 {
     struct addrinfo* resolved;
     struct addrinfo hints;
     struct sockaddr* server_addr;
     socklen_t server_addr_len;
     memset(&hints, 0, sizeof(hints));
-    if(ipv4)
-        hints.ai_family = AF_INET;
-    else
-    {
-        hints.ai_family = AF_INET6;
-        hints.ai_flags = AI_ADDRCONFIG;
-    }
-    char server_service[6];
-    sprintf(server_service, "%d", server->port);
+    hints.ai_family = AF_INET;
+    char server_service[8];
+    snprintf(server_service, sizeof(server_service), "%d", server->port);
     hints.ai_socktype = SOCK_DGRAM;
-    if (getaddrinfo(server->host, server_service, &hints, &resolved) != 0) {
-        CHIAKI_LOGE(log, "remote/stun.h: Failed to resolve STUN server '%s', error was " CHIAKI_SOCKET_ERROR_FMT, server->host, CHIAKI_SOCKET_ERROR_VALUE);
+    int gai_err = getaddrinfo(server->host, server_service, &hints, &resolved);
+    if (gai_err != 0) {
+        CHIAKI_LOGE(log, "remote/stun.h: Failed to resolve STUN server '%s', error was %s", server->host, gai_strerror(gai_err));
         return false;
     }
     server_addr = resolved->ai_addr;
-    if(ipv4)
-        server_addr_len = sizeof(struct sockaddr_in);
-    else
-        server_addr_len = sizeof(struct sockaddr_in6);
+    server_addr_len = sizeof(struct sockaddr_in);
 
+    // All multi-byte fields are accessed with memcpy, the buffers are not aligned for them
+    uint16_t u16;
+    uint32_t u32;
     uint8_t binding_req[STUN_HEADER_SIZE];
     memset(binding_req, 0, sizeof(binding_req));
-    *(uint16_t*)(&binding_req[0]) = htons(STUN_MSG_TYPE_BINDING_REQUEST);
-    *(uint16_t*)(&binding_req[2]) = htons(0);  // Length
-    *(int*)(&binding_req[4]) = htonl(STUN_MAGIC_COOKIE);
+    u16 = htons(STUN_MSG_TYPE_BINDING_REQUEST);
+    memcpy(&binding_req[0], &u16, sizeof(u16));
+    u16 = htons(0); // Length
+    memcpy(&binding_req[2], &u16, sizeof(u16));
+    u32 = htonl(STUN_MAGIC_COOKIE);
+    memcpy(&binding_req[4], &u32, sizeof(u32));
     chiaki_random_bytes_crypt(&binding_req[8], STUN_TRANSACTION_ID_LENGTH);
 
     CHIAKI_SSIZET_TYPE sent = sendto(*sock, (CHIAKI_SOCKET_BUF_TYPE)binding_req, sizeof(binding_req), 0, server_addr, server_addr_len);
@@ -541,20 +480,22 @@ static bool stun_get_external_address_from_server(ChiakiLog *log, StunServer *se
         return false;
     }
 
-
-    if (*(uint16_t*)(&binding_resp[0]) != htons(STUN_MSG_TYPE_BINDING_RESPONSE)) {
+    memcpy(&u16, &binding_resp[0], sizeof(u16));
+    if (u16 != htons(STUN_MSG_TYPE_BINDING_RESPONSE)) {
         CHIAKI_LOGE(log, "remote/stun.h: Received STUN response with invalid message type");
         return false;
     }
 
     // Verify length stored in binding_resp[2] is correct
-    size_t expected_size = ntohs(*(uint16_t*)(&binding_resp[2])) + STUN_HEADER_SIZE;
-    if (received != expected_size) {
+    memcpy(&u16, &binding_resp[2], sizeof(u16));
+    size_t expected_size = ntohs(u16) + STUN_HEADER_SIZE;
+    if ((size_t)received != expected_size) {
         CHIAKI_LOGE(log, "remote/stun.h: Received STUN response with invalid length: %zd received, %zu expected", received, expected_size);
         return false;
     }
 
-    if (*(int*)(&binding_resp[4]) != htonl(STUN_MAGIC_COOKIE)) {
+    memcpy(&u32, &binding_resp[4], sizeof(u32));
+    if (u32 != htonl(STUN_MAGIC_COOKIE)) {
         CHIAKI_LOGE(log, "remote/stun.h: Received STUN response with invalid magic cookie");
         return false;
     }
@@ -564,13 +505,14 @@ static bool stun_get_external_address_from_server(ChiakiLog *log, StunServer *se
         return false;
     }
 
-    //uint16_t response_attrs_length = ntohs(*(uint16_t*)(&binding_resp[2]));
     size_t response_pos = STUN_HEADER_SIZE;
     // Check we can read 4 bytes of attribute data
     while (response_pos + 4 <= (size_t)received)
     {
-        uint16_t attr_type = ntohs(*(uint16_t*)(&binding_resp[response_pos]));
-        uint16_t attr_length = ntohs(*(uint16_t*)(&binding_resp[response_pos + 2]));
+        memcpy(&u16, &binding_resp[response_pos], sizeof(u16));
+        uint16_t attr_type = ntohs(u16);
+        memcpy(&u16, &binding_resp[response_pos + 2], sizeof(u16));
+        uint16_t attr_length = ntohs(u16);
         // check that the whole advertised message has been received
         if(attr_length > (size_t)received - response_pos - (sizeof(attr_type) + sizeof(attr_length)))
         {
@@ -591,31 +533,32 @@ static bool stun_get_external_address_from_server(ChiakiLog *log, StunServer *se
         }
         bool xored = attr_type == STUN_ATTRIB_XOR_MAPPED_ADDRESS;
         uint8_t family = binding_resp[response_pos + 5];
+        uint16_t raw_port;
+        memcpy(&raw_port, &binding_resp[response_pos + 6], sizeof(raw_port));
         if (family == STUN_MAPPED_ADDR_FAMILY_IPV4) {
             if (attr_length != 8) {
                  CHIAKI_LOGE(log, "remote/stun.h: Received STUN_MAPPED_ADDR_FAMILY_IPV4 with invalid data!");
                  CHIAKI_LOGE(log, "remote/stun.h: Expected atribute length: 8. Received attribute length %u", attr_length);
                  return false;
             }
+            uint32_t addr;
+            memcpy(&addr, &binding_resp[response_pos + 8], sizeof(addr));
             if (xored) {
-                uint16_t xored_port = *(uint16_t*)(&binding_resp[response_pos + 6]) ^ (uint16_t)(htonl(STUN_MAGIC_COOKIE));
+                uint16_t xored_port = raw_port ^ (uint16_t)(htonl(STUN_MAGIC_COOKIE));
                 *port = ntohs(xored_port);
-                uint32_t xored_addr = *(uint32_t*)(&binding_resp[response_pos + 8]) ^ htonl(STUN_MAGIC_COOKIE);
-                uint32_t addr = xored_addr;
-                inet_ntop(AF_INET, &addr, address, INET_ADDRSTRLEN);
+                addr ^= htonl(STUN_MAGIC_COOKIE);
             } else {
-                *port = ntohs(*(uint16_t*)(&binding_resp[response_pos + 6]));
-                uint32_t addr = *(uint32_t*)(&binding_resp[response_pos + 8]);
-                inet_ntop(AF_INET, &addr, address, INET_ADDRSTRLEN);
+                *port = ntohs(raw_port);
             }
+            inet_ntop(AF_INET, &addr, address, INET_ADDRSTRLEN);
         } else if (family == STUN_MAPPED_ADDR_FAMILY_IPV6) {
             if (attr_length != 20) {
                  CHIAKI_LOGE(log, "remote/stun.h: Received STUN_MAPPED_ADDR_FAMILY_IPV6 with invalid data!");
-                 CHIAKI_LOGE(log, "remote/stun.h: Expected atribute length: 20. Received attribute length %"PRId16, attr_length);
+                 CHIAKI_LOGE(log, "remote/stun.h: Expected atribute length: 20. Received attribute length %u", attr_length);
                  return false;
             }
             if (xored) {
-                uint16_t xored_port = *(uint16_t*)(&binding_resp[response_pos + 6]) ^ (uint16_t)(htonl(STUN_MAGIC_COOKIE));
+                uint16_t xored_port = raw_port ^ (uint16_t)(htonl(STUN_MAGIC_COOKIE));
                 *port = ntohs(xored_port);
 
                 // XOR address with concat(STUN_MAGIC_COOKIE, transaction_id)
@@ -628,7 +571,7 @@ static bool stun_get_external_address_from_server(ChiakiLog *log, StunServer *se
                 }
                 inet_ntop(AF_INET6, &xored_addr, address, INET6_ADDRSTRLEN);
             } else {
-                *port = ntohs(*(uint16_t*)(&binding_resp[response_pos + 6]));
+                *port = ntohs(raw_port);
                 inet_ntop(AF_INET6, &binding_resp[response_pos + 8], address, INET6_ADDRSTRLEN);
             }
         } else {

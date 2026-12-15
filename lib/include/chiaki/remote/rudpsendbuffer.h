@@ -16,6 +16,12 @@
 extern "C" {
 #endif
 
+/**
+ * Number of packet slots of the Rudp Send Buffer.
+ * Also used as the size of acked seq num arrays passed to chiaki_rudp_send_buffer_ack().
+ */
+#define CHIAKI_RUDP_SEND_BUFFER_SIZE 16
+
 typedef struct chiaki_rudp_send_buffer_packet_t ChiakiRudpSendBufferPacket;
 
 typedef struct chiaki_rudp_send_buffer_t
